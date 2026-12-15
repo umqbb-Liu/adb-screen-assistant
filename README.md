@@ -80,20 +80,25 @@
 
 ## 三、界面截图
 
-> 截图待补充。可将主界面、设备连接、文件管理、应用管理、串口调试、无线配对、开源许可等截图放入 `docs/screenshots/` 并在此引用。
+**主界面：设备连接、投屏参数、常用调试操作与交互式 Shell**
 
-```
-docs/screenshots/main.png
-docs/screenshots/files.png
-docs/screenshots/apps.png
-docs/screenshots/serial.png
-```
+![主界面](docs/screenshots/01-main.png)
+
+**关于窗口：版本信息与开源许可入口**
+
+![关于](docs/screenshots/02-about.png)
+
+**调试工具箱：外设 / 存储 / 文件、网络、相机控制**
+
+![调试工具箱](docs/screenshots/03-toolbox.png)
+
+> 文件管理、应用管理、串口多指令、无线配对、开源许可等界面截图将陆续补充到 `docs/screenshots/`。
 
 ---
 
 ## 四、快速开始（普通用户）
 
-1. 到 [Releases](../../releases) 下载 `ADB投屏调试助手.exe`（单文件，约 55 MB，64 位 Windows 10/11）。
+1. 到 [Releases](https://github.com/umqbb-Liu/adb-screen-assistant/releases) 下载 `ADB投屏调试助手.exe`（单文件，约 55 MB，64 位 Windows 10/11）。
 2. 双击运行；首次通过 USB 连接时，在安卓设备弹窗中勾选“允许 USB 调试”。
 3. 无需安装 Python、adb 或 scrcpy，全部依赖已内置。
 
