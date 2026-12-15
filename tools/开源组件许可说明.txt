@@ -1,0 +1,32 @@
+ADB投屏调试助手 — 开源组件与许可说明
+更新日期：2026-12-16
+
+本软件为安卓设备调试辅助工具，图形操作界面由本项目开发；下列第三方组件以可执行文件形式内置，仅通过命令行被调用，未修改其程序代码。
+
+一、adb（Android Debug Bridge / Android SDK Platform-Tools）
+- 版本：37.0.3（Windows x64）
+- 版权：Copyright (C) Google LLC
+- 许可证：Apache License 2.0
+- 官方来源：https://developer.android.com/tools/releases/platform-tools
+- Apache-2.0 全文：https://www.apache.org/licenses/LICENSE-2.0
+- 随附声明：tools/platform-tools/NOTICE.txt
+
+二、scrcpy（安卓投屏与控制工具）
+- 版本：5.1（Windows x64）
+- 版权：Copyright (C) 2018 Genymobile；Copyright (C) 2018-2026 Romain Vimont
+- 许可证：Apache License 2.0
+- 官方来源：https://github.com/Genymobile/scrcpy
+- Apache-2.0 全文：https://www.apache.org/licenses/LICENSE-2.0
+- 随附许可：tools/scrcpy/LICENSE.txt
+
+三、scrcpy 运行所依赖的开源库
+scrcpy 的 Windows 发行包还包含 FFmpeg（avcodec / avformat / avutil / swresample）、
+SDL3、libusb 等开源运行库，其版权与具体许可条款以各组件官方声明及随附文件为准。
+
+四、许可与免责
+Apache License 2.0 完整文本可在 https://www.apache.org/licenses/LICENSE-2.0 获取。
+本软件按“现状”提供，不附带任何明示或默示担保；在法律允许的范围内，
+作者不对使用本软件造成的任何直接或间接损失承担责任。
+
+五、隐私说明
+本软件不收集、不上传任何设备数据；所有调试命令均在本机与已授权的安卓设备之间直接执行。

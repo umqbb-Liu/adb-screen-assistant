@@ -1,0 +1,40 @@
+# ===== 运行时生成（不入库）=====
+config.json
+logs/
+截图/
+*.log
+
+# ===== 内置第三方二进制（体积大、随版本更新）=====
+# 开发者可运行 scripts/获取依赖.ps1 自动下载；
+# 普通用户请直接使用 GitHub Releases 中的单文件 exe。
+tools/platform-tools/
+tools/scrcpy/
+# 但保留第三方许可说明文本
+!tools/开源组件许可说明.txt
+
+# ===== 打包产物 =====
+build/
+dist/
+*.spec
+*.exe
+*.zip
+*.7z
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ===== IDE / 系统 =====
+.idea/
+.vscode/
+*.swp
+*.swo
+*.user
+Thumbs.db
+Desktop.ini
+.DS_Store

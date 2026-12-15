@@ -1,0 +1,15 @@
+{
+  "adb_path": "",
+  "scrcpy_path": "",
+  "enable_log_file": false,
+  "stay_awake": true,
+  "turn_screen_off": false,
+  "fullscreen": false,
+  "always_on_top": false,
+  "max_size": "原始",
+  "bitrate": "8",
+  "window_title": "ADB投屏",
+  "extra_args": "",
+  "auto_refresh": true,
+  "screenshot_dir": ""
+}

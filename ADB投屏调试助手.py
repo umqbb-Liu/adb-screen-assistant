@@ -1,0 +1,5485 @@
+# -*- coding: utf-8 -*-
+"""
+ADB 投屏调试助手（Windows）
+功能：一键启动 ADB 服务 / 设备管理（USB + 网络）/ scrcpy 投屏 /
+      交互式 ADB Shell 终端（命令历史、Ctrl+C）/ 截图、装 APK、文件推拉、logcat 等快捷操作。
+中性调试工具，不绑定任何公司 / 个人信息。
+"""
+
+import os
+import sys
+import json
+import glob
+import time
+import queue
+import shlex
+import posixpath
+import re
+import xml.etree.ElementTree as ET
+import shutil
+import threading
+import subprocess
+import tempfile
+import datetime
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog
+from tkinter import font as tkfont
+import math
+import webbrowser
+
+
+# 后台线程在窗口关闭/主循环退出后调用 after 时，Tk 会抛 TclError/RuntimeError，
+# 这里统一静默丢弃，避免关闭窗口瞬间控制台打印线程异常。
+_orig_tk_after = tk.Misc.after
+
+
+def _safe_tk_after(self, ms, func=None, *args):
+    try:
+        return _orig_tk_after(self, ms, func, *args)
+    except (tk.TclError, RuntimeError):
+        return None
+
+
+tk.Misc.after = _safe_tk_after
+
+
+# ----------------------------------------------------------------------------
+# 圆角立体按钮（Canvas 自绘：纵向渐变 + 顶部高光 + 圆角描边 + 按下凹陷）
+# 全局替换 ttk.Button，接口兼容 text/command/style/width/state/configure。
+# ----------------------------------------------------------------------------
+def _hex_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _rgb_hex(r, g, b):
+    return "#%02x%02x%02x" % (max(0, min(255, int(r))),
+                             max(0, min(255, int(g))),
+                             max(0, min(255, int(b))))
+
+
+def _mix(c1, c2, t):
+    a, b = _hex_rgb(c1), _hex_rgb(c2)
+    return _rgb_hex(a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t)
+
+
+def _round_points(x1, y1, x2, y2, r, steps=8):
+    r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)
+    pts = []
+    for cx, cy, a0, a1 in ((x2 - r, y1 + r, -90, 0),
+                          (x2 - r, y2 - r, 0, 90),
+                          (x1 + r, y2 - r, 90, 180),
+                          (x1 + r, y1 + r, 180, 270)):
+        for i in range(steps + 1):
+            a = math.radians(a0 + (a1 - a0) * i / steps)
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    return pts
+
+
+class RoundedButton(tk.Canvas):
+    _FONT = ("Microsoft YaHei UI", 10, "bold")
+
+    def __init__(self, master=None, text="", command=None, style=None,
+                 width=None, height=36, radius=9, **kw):
+        parent_bg = self._resolve_bg(master)
+        super().__init__(master, highlightthickness=0, bd=0, bg=parent_bg)
+        self._text = text
+        self._command = command
+        self._style = style or ""
+        self._width_chars = width
+        self._bh = height
+        self._r = radius
+        self._enabled = True
+        self._hover = False
+        self._pressed = False
+        self._font = tkfont.Font(font=self._FONT)
+        self._bw = self._calc_w()
+        super().configure(width=self._bw, height=self._bh)
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<space>", self._on_key)
+        self.bind("<Return>", self._on_key)
+        self._draw()
+
+    @staticmethod
+    def _resolve_bg(master):
+        try:
+            bg = master.cget("background")
+            if bg:
+                return bg
+        except Exception:
+            pass
+        return "#dde5ee"
+
+    def _calc_w(self):
+        text_w = self._font.measure(self._text or "")
+        if self._width_chars:
+            try:
+                char_w = int(self._font.measure("0") * int(self._width_chars))
+                return max(64, text_w + 32, char_w + 32)
+            except Exception:
+                pass
+        return max(60, text_w + 32)
+
+    def _palette(self):
+        accent = "Accent" in (self._style or "")
+        if not self._enabled:
+            if accent:
+                return ("#c7d5ea", "#b9c9e2", "#a9bbd8", "#ffffff")
+            return ("#f3f6fa", "#dde5ee", "#dbe3ee", "#9aa8ba")
+        if self._pressed:
+            if accent:
+                return ("#2b63c8", "#2354b4", "#1e4aa0", "#ffffff")
+            return ("#dce6f2", "#cfdcee", "#b9cbe2", "#1e293b")
+        if self._hover:
+            if accent:
+                return ("#5d95f6", "#3b79e9", "#2f6fe0", "#ffffff")
+            return ("#ffffff", "#dce9fb", "#8fb0e0", "#16305c")
+        if accent:
+            return ("#4b87f1", "#2f6fe0", "#2a62c6", "#ffffff")
+        return ("#ffffff", "#e7eef8", "#bcc9da", "#1e293b")
+
+    def _draw(self):
+        self.delete("all")
+        w = self.winfo_width()
+        if w <= 1:
+            w = self._bw
+        h = self._bh
+        top, bottom, border, fg = self._palette()
+        r = min(self._r, h / 2, w / 2)
+        # 纵向渐变（按圆角逐行裁剪）
+        for y in range(h):
+            if y < r:
+                dy = r - y
+                inset = r - int(math.sqrt(max(0.0, r * r - dy * dy)))
+            elif y > h - r:
+                dy = y - (h - r)
+                inset = r - int(math.sqrt(max(0.0, r * r - dy * dy)))
+            else:
+                inset = 0
+            color = _mix(top, bottom, y / max(1, h - 1))
+            self.create_line(inset, y, w - inset - 1, y, fill=color)
+        # 圆角描边
+        self.create_polygon(_round_points(0.5, 0.5, w - 0.5, h - 0.5, r),
+                            fill="", outline=border, width=1)
+        # 顶部高光线
+        if not self._pressed:
+            hl = _mix(top, "#ffffff", 0.55)
+            self.create_line(r + 1, 1, w - r - 2, 1, fill=hl)
+        # 文字（按下时下移 1px）
+        ty = h / 2 + (1 if self._pressed else 0)
+        self.create_text(w / 2, ty, text=self._text, fill=fg, font=self._FONT)
+
+    def _on_configure(self, event):
+        if event.width != self._bw or event.height != self._bh:
+            self._bw = event.width
+            self._draw()
+
+    def _on_enter(self, _e):
+        if self._enabled:
+            self._hover = True
+            self._draw()
+
+    def _on_leave(self, _e):
+        self._hover = False
+        self._pressed = False
+        self._draw()
+
+    def _on_press(self, _e):
+        if self._enabled:
+            self._pressed = True
+            self._draw()
+
+    def _on_release(self, event):
+        if not self._enabled:
+            return
+        was_pressed = self._pressed
+        self._pressed = False
+        self._draw()
+        if was_pressed and self._command:
+            x, y = event.x, event.y
+            if 0 <= x <= self.winfo_width() and 0 <= y <= self.winfo_height():
+                self._command()
+
+    def _on_key(self, _e):
+        if self._enabled and self._command:
+            self._pressed = True
+            self._draw()
+            self.after(90, lambda: (self._draw(), self._command()))
+
+    # ---- ttk.Button 兼容接口 ----
+    def configure(self, cnf=None, **kw):
+        if cnf is None:
+            cnf = {}
+        cnf = dict(cnf)
+        cnf.update(kw)
+        changed = False
+        if "text" in cnf:
+            self._text = str(cnf["text"])
+            self._bw = self._calc_w()
+            changed = True
+        if "command" in cnf:
+            self._command = cnf["command"]
+        if "style" in cnf:
+            self._style = cnf["style"] or ""
+            changed = True
+        if "width" in cnf:
+            self._width_chars = cnf["width"]
+            self._bw = self._calc_w()
+            changed = True
+        if "state" in cnf:
+            st = cnf["state"]
+            if isinstance(st, str):
+                self._enabled = st != "disabled"
+            else:
+                self._enabled = "disabled" not in list(st)
+            changed = True
+        if changed:
+            super().configure(width=self._bw, height=self._bh)
+            self._draw()
+
+    config = configure
+
+    def cget(self, key):
+        if key == "text":
+            return self._text
+        if key == "command":
+            return self._command
+        if key == "style":
+            return self._style
+        if key == "state":
+            return "normal" if self._enabled else "disabled"
+        if key == "width":
+            return self._width_chars
+        return super().cget(key)
+
+    def state(self, statespec=None):
+        if statespec is None:
+            return ("!disabled",) if self._enabled else ("disabled",)
+        if isinstance(statespec, str):
+            statespec = statespec.split()
+        if "disabled" in statespec:
+            self._enabled = False
+        if "!disabled" in statespec:
+            self._enabled = True
+        self._draw()
+        return ()
+
+    def instate(self, statespec, callback=None):
+        if isinstance(statespec, str):
+            statespec = statespec.split()
+        ok = ("disabled" in statespec) == (not self._enabled)
+        if callback is not None and ok:
+            callback()
+        return ok
+
+
+# 全局替换：之后所有 ttk.Button(...) 均为圆角立体按钮
+ttk.Button = RoundedButton
+
+# ----------------------------------------------------------------------------
+# 常量与路径
+# ----------------------------------------------------------------------------
+APP_NAME = "ADB投屏调试助手"
+NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
+
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(sys.executable)
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def resource_path(rel):
+    """打包后资源在 sys._MEIPASS；源码运行时在脚本目录。"""
+    base = getattr(sys, "_MEIPASS", None) or APP_DIR
+    return os.path.join(base, rel)
+
+# 内置免安装组件：打包后位于解压目录 tools 下，源码运行时位于项目 tools 下
+BUILTIN_ADB = resource_path(os.path.join("tools", "platform-tools", "adb.exe"))
+BUILTIN_SCRCPY = resource_path(os.path.join("tools", "scrcpy", "scrcpy.exe"))
+
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+LOG_DIR = os.path.join(APP_DIR, "logs")
+SHOT_DIR_DEFAULT = os.path.join(APP_DIR, "截图")
+os.makedirs(SHOT_DIR_DEFAULT, exist_ok=True)
+
+
+def ensure_log_dir():
+    """仅在真正需要写日志时创建 logs 目录（默认不生成任何日志文件）。"""
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        return LOG_DIR
+    except Exception:
+        return ""
+
+
+DEFAULT_CONFIG = {
+    "adb_path": "",
+    "scrcpy_path": "",
+    "enable_log_file": False,
+    "stay_awake": True,
+    "turn_screen_off": False,
+    "fullscreen": False,
+    "always_on_top": False,
+    "max_size": "原始",
+    "bitrate": "8",
+    "window_title": "ADB投屏",
+    "extra_args": "",
+    "auto_refresh": True,
+    "screenshot_dir": "",
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def find_adb(cfg):
+    """优先使用软件内置 adb；其次旧配置、PATH、常见安装位置、scrcpy 同目录。"""
+    candidates = []
+    if os.path.isfile(BUILTIN_ADB):
+        candidates.append(BUILTIN_ADB)
+    if cfg.get("adb_path"):
+        candidates.append(cfg["adb_path"])
+    found = shutil.which("adb")
+    if found:
+        candidates.append(found)
+    candidates += [
+        r"D:\Android\sdk\platform-tools\adb.exe",
+        r"C:\Android\sdk\platform-tools\adb.exe",
+        r"C:\Users\%s\AppData\Local\Android\Sdk\platform-tools\adb.exe" % os.environ.get("USERNAME", ""),
+    ]
+    candidates += glob.glob(r"D:\Program Files (x86)\scrcpy-win64-*\adb.exe")
+    candidates += glob.glob(r"C:\Program Files\scrcpy-win64-*\adb.exe")
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return os.path.normpath(p)
+    return ""
+
+
+def find_scrcpy(cfg):
+    candidates = []
+    if os.path.isfile(BUILTIN_SCRCPY):
+        candidates.append(BUILTIN_SCRCPY)
+    if cfg.get("scrcpy_path"):
+        candidates.append(cfg["scrcpy_path"])
+    found = shutil.which("scrcpy")
+    if found:
+        candidates.append(found)
+    candidates += glob.glob(r"D:\Program Files (x86)\scrcpy-win64-*\scrcpy.exe")
+    candidates += glob.glob(r"C:\Program Files\scrcpy-win64-*\scrcpy.exe")
+    candidates += glob.glob(r"C:\Program Files (x86)\scrcpy-win64-*\scrcpy.exe")
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return os.path.normpath(p)
+    return ""
+
+
+def run_cmd(cmd, timeout=20, binary=False, env=None):
+    """执行命令，返回 (returncode, stdout_text_or_bytes, stderr_text)。"""
+    try:
+        p = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=NO_WINDOW,
+            env=env,
+        )
+        if binary:
+            return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
+        return (
+            p.returncode,
+            p.stdout.decode("utf-8", "replace"),
+            p.stderr.decode("utf-8", "replace"),
+        )
+    except subprocess.TimeoutExpired:
+        return -1, "", "命令执行超时（%ss）" % timeout
+    except FileNotFoundError:
+        return -2, "", "找不到程序：%s" % cmd[0]
+    except Exception as e:
+        return -3, "", str(e)
+
+
+# ----------------------------------------------------------------------------
+# 交互式 ADB Shell 会话（后台读线程）
+# ----------------------------------------------------------------------------
+class ShellSession:
+    def __init__(self, adb_path, serial, out_queue):
+        self.adb = adb_path
+        self.serial = serial
+        self.q = out_queue
+        self.alive = False
+        self.proc = None
+        cmd = [adb_path]
+        if serial:
+            cmd += ["-s", serial]
+        # 关闭远端回显：命令由本软件统一着色显示，避免“输入一次、屏幕显示两遍”
+        cmd += ["shell", "stty -echo 2>/dev/null; exec sh"]
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+                creationflags=NO_WINDOW,
+            )
+            self.alive = True
+            threading.Thread(target=self._reader, daemon=True).start()
+        except Exception as e:
+            self.q.put(("log", "启动 Shell 失败：%s" % e, "err"))
+
+    def _reader(self):
+        try:
+            while True:
+                chunk = self.proc.stdout.read(4096)
+                if not chunk:
+                    break
+                self.q.put(("out", chunk.decode("utf-8", "replace")))
+        except Exception:
+            pass
+        finally:
+            self.alive = False
+            self.q.put(("shell_exit", None))
+
+    def send(self, text):
+        if not self.alive or not self.proc or not self.proc.stdin:
+            return False
+        try:
+            self.proc.stdin.write(text.encode("utf-8"))
+            self.proc.stdin.flush()
+            return True
+        except Exception:
+            self.alive = False
+            return False
+
+    def interrupt(self):
+        return self.send("\x03")
+
+    def close(self):
+        self.alive = False
+        if self.proc:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+
+# ----------------------------------------------------------------------------
+# 安卓文件管理器（浏览根目录 / 拉取 / 推送）
+# ----------------------------------------------------------------------------
+class RemoteDirPicker(tk.Toplevel):
+    """设备端目录选择器：只列文件夹，双击进入，确定返回目录路径。"""
+
+    def __init__(self, master, adb_path, serial, start="/sdcard",
+                 title="选择设备目录"):
+        super().__init__(master)
+        self.title(title)
+        self.geometry("580x480")
+        self.minsize(480, 380)
+        self.configure(bg="#dde5ee")
+        self.adb = adb_path
+        self.serial = serial
+        self.path = start or "/sdcard"
+        self.result = None
+        self._loading = False
+        self.entry_map = {}
+
+        top = ttk.Frame(self, padding=(8, 8, 8, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="目录：").pack(side="left")
+        self.path_var = tk.StringVar(value=self.path)
+        ent = ttk.Entry(top, textvariable=self.path_var)
+        ent.pack(side="left", fill="x", expand=True, padx=4)
+        ent.bind("<Return>", lambda e: self.load())
+        ttk.Button(top, text="转到", command=self.load).pack(side="left")
+        ttk.Button(top, text="上级", command=self.go_up).pack(side="left", padx=(4, 0))
+        ttk.Button(top, text="刷新", command=self.load).pack(side="left", padx=(4, 0))
+
+        mid = ttk.Frame(self, padding=(8, 4))
+        mid.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(mid, columns=("name", "date"),
+                                 show="headings", selectmode="browse")
+        self.tree.heading("name", text="文件夹")
+        self.tree.heading("date", text="修改时间")
+        self.tree.column("name", width=380, anchor="w")
+        self.tree.column("date", width=150, anchor="center")
+        vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", lambda e: self.enter_selected())
+
+        bot = ttk.Frame(self, padding=(8, 4, 8, 8))
+        bot.pack(fill="x")
+        self.tip_var = tk.StringVar(value="双击文件夹进入；点“选择当前目录”确认。")
+        ttk.Label(bot, textvariable=self.tip_var,
+                  foreground="#64748b").pack(side="left")
+        ttk.Button(bot, text="选择当前目录",
+                   command=self.choose_current).pack(side="right")
+        ttk.Button(bot, text="取消", command=self.destroy).pack(side="right", padx=6)
+
+        self.transient(master)
+        self.grab_set()
+        self.load()
+
+    def load(self):
+        if self._loading:
+            return
+        path = self.path_var.get().strip() or "/"
+        self._loading = True
+        self.tip_var.set("读取中…")
+        threading.Thread(target=self._worker, args=(path,), daemon=True).start()
+
+    def _worker(self, path):
+        qpath = shlex.quote(path.rstrip("/") + "/")
+        rc, out, err = run_cmd(
+            [self.adb, "-s", self.serial, "shell",
+             "ls -la " + qpath], timeout=20)
+        dirs = []
+        if rc == 0:
+            for line in (out or "").splitlines():
+                if not line or line.startswith("total "):
+                    continue
+                p = line.split(None, 7)
+                if len(p) < 8:
+                    continue
+                perm, name = p[0], p[7]
+                if name in (".", ".."):
+                    continue
+                if perm.startswith("d") or perm.startswith("l"):
+                    target = ""
+                    if " -> " in name:
+                        name, target = name.split(" -> ", 1)
+                        name, target = name.strip(), target.strip()
+                    dirs.append((name, p[5] + " " + p[6], target))
+        dirs.sort(key=lambda x: x[0].lower())
+        self.after(0, self._fill, path, dirs, (err or "").strip())
+
+    def _fill(self, path, dirs, error):
+        self._loading = False
+        self.path = path
+        self.path_var.set(path)
+        self.tree.delete(*self.tree.get_children())
+        self.entry_map = {}
+        for name, date, target in dirs:
+            self.tree.insert("", "end", values=(name, date))
+            self.entry_map[name] = target
+        if error:
+            self.tip_var.set("读取失败（可能无权限）：%s" % error[-80:])
+        else:
+            self.tip_var.set("共 %d 个文件夹；双击进入，或直接选择当前目录。" % len(dirs))
+
+    def enter_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        name = self.tree.item(sel[0], "values")[0]
+        target = self.entry_map.get(name, "")
+        if target.startswith("/"):
+            new = posixpath.normpath(target)
+        elif target:
+            new = posixpath.normpath(posixpath.join(self.path, target))
+        else:
+            new = posixpath.normpath(posixpath.join(self.path, name))
+        self.path_var.set(new)
+        self.load()
+
+    def go_up(self):
+        if self.path == "/":
+            return
+        self.path_var.set(posixpath.dirname(self.path.rstrip("/")) or "/")
+        self.load()
+
+    def choose_current(self):
+        self.result = self.path
+        self.destroy()
+
+
+class FileManager(tk.Toplevel):
+    def __init__(self, master, adb_path, serial, start_path="/"):
+        super().__init__(master)
+        self.title("安卓文件管理器 - %s" % serial)
+        self.geometry("960x620")
+        self.minsize(760, 460)
+        self.configure(bg="#dde5ee")
+        self.adb = adb_path
+        self.serial = serial
+        self.path = start_path
+        self._loading = False
+        self._busy = False
+        self._last_local = ""
+        self.entry_map = {}
+        self._action_buttons = []
+
+        top = ttk.Frame(self, padding=(8, 8, 8, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="路径：").pack(side="left")
+        self.path_var = tk.StringVar(value=start_path)
+        self.path_entry = ttk.Entry(top, textvariable=self.path_var)
+        self.path_entry.pack(side="left", fill="x", expand=True, padx=4)
+        self.path_entry.bind("<Return>", lambda e: self.load())
+        ttk.Button(top, text="转到", command=self.load).pack(side="left")
+        ttk.Button(top, text="上级", command=self.go_up).pack(side="left", padx=(4, 0))
+        ttk.Button(top, text="刷新", command=self.load).pack(side="left", padx=(4, 0))
+
+        mid = ttk.Frame(self, padding=(8, 4))
+        mid.pack(fill="both", expand=True)
+        cols = ("name", "size", "type", "date")
+        self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
+        self.tree.heading("name", text="名称")
+        self.tree.heading("size", text="大小")
+        self.tree.heading("type", text="类型")
+        self.tree.heading("date", text="修改时间")
+        self.tree.column("name", width=340, anchor="w")
+        self.tree.column("size", width=100, anchor="e")
+        self.tree.column("type", width=80, anchor="center")
+        self.tree.column("date", width=150, anchor="center")
+        vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", self.on_double)
+
+        bot = ttk.Frame(self, padding=(8, 4, 8, 8))
+        bot.pack(fill="x")
+        r1 = ttk.Frame(bot)
+        r1.pack(fill="x")
+        self.btn_pull = ttk.Button(r1, text="拉取选中到电脑（可多选）",
+                                    command=self.pull_selected)
+        self.btn_pull.pack(side="left")
+        self.btn_push_file = ttk.Button(r1, text="推送文件到当前目录",
+                                        command=self.push_files)
+        self.btn_push_file.pack(side="left", padx=6)
+        self.btn_push_dir = ttk.Button(r1, text="推送文件夹到当前目录",
+                                       command=self.push_folder)
+        self.btn_push_dir.pack(side="left")
+        self.btn_push_pick = ttk.Button(r1, text="推送到指定目录…",
+                                        command=self.push_to_other)
+        self.btn_push_pick.pack(side="left", padx=6)
+        self.status_var = tk.StringVar(value="准备读取…")
+        ttk.Label(r1, textvariable=self.status_var,
+                  style="Status.TLabel").pack(side="right")
+
+        r2 = ttk.Frame(bot)
+        r2.pack(fill="x", pady=(6, 0))
+        self.btn_copy = ttk.Button(r2, text="复制到…（设备内）", command=self.copy_to)
+        self.btn_copy.pack(side="left")
+        self.btn_move = ttk.Button(r2, text="移动到…（设备内）", command=self.move_to)
+        self.btn_move.pack(side="left", padx=6)
+        self.btn_mkdir = ttk.Button(r2, text="新建文件夹", command=self.mkdir)
+        self.btn_mkdir.pack(side="left")
+        self.btn_open_local = ttk.Button(r2, text="打开电脑保存目录",
+                                         command=self.open_local)
+        self.btn_open_local.pack(side="left", padx=6)
+        ttk.Label(r2, text="提示：按住 Ctrl/Shift 可多选；双击文件夹进入。",
+                  foreground="#64748b").pack(side="left", padx=8)
+
+        self._action_buttons = [self.btn_pull, self.btn_push_file, self.btn_push_dir,
+                                self.btn_push_pick, self.btn_copy, self.btn_move,
+                                self.btn_mkdir]
+        self.load()
+
+    def load(self):
+        if self._loading:
+            return
+        path = self.path_var.get().strip() or "/"
+        self._loading = True
+        self.status_var.set("读取中…")
+        threading.Thread(target=self._load_worker, args=(path,), daemon=True).start()
+
+    def _load_worker(self, path):
+        # 尾斜杠确保 /sdcard 这类符号链接目录列出内容，而不是链接本身
+        qpath = shlex.quote(path.rstrip("/") + "/")
+        cmd = "ls -la " + qpath
+        rc, out, err = run_cmd([self.adb, "-s", self.serial, "shell", cmd], timeout=20)
+        items = []
+        error = ""
+        if rc == 0:
+            for line in out.splitlines():
+                if not line or line.startswith("total "):
+                    continue
+                # 真机为 8 列：权限 链接数 属主 属组 大小 日期 时间 名称
+                parts = line.split(None, 7)
+                if len(parts) < 8:
+                    continue
+                perm = parts[0]
+                size = parts[4]
+                date = parts[5] + " " + parts[6]
+                name = parts[7]
+                is_dir = perm.startswith("d")
+                is_link = perm.startswith("l")
+                target = ""
+                if is_link and " -> " in name:
+                    name, target = name.split(" -> ", 1)
+                    name = name.strip()
+                    target = target.strip()
+                if is_dir:
+                    ftype = "目录"
+                elif is_link:
+                    ftype = "链接"
+                else:
+                    ftype = "文件"
+                items.append((name, "" if is_dir else size, ftype, date,
+                              is_dir, is_link, target))
+        else:
+            error = (err or out).strip()
+        # 目录 -> 链接 -> 文件，同类按名称排序
+        rank = {"目录": 0, "链接": 1, "文件": 2}
+        items.sort(key=lambda x: (rank.get(x[2], 3), x[0].lower()))
+        self.after(0, self._fill, path, items, error)
+
+    def _fill(self, path, items, error):
+        self._loading = False
+        self.path = path
+        self.path_var.set(path)
+        self.tree.delete(*self.tree.get_children())
+        self.entry_map = {}
+        for name, size, ftype, date, is_dir, is_link, target in items:
+            self.tree.insert("", "end", values=(name, size, ftype, date))
+            self.entry_map[name] = {"is_dir": is_dir, "is_link": is_link, "target": target}
+        if error:
+            self.status_var.set("无法读取（可能无权限）：%s" % error[-90:])
+        else:
+            self.status_var.set("%d 项；双击目录/链接进入" % len(items))
+
+    def on_double(self, event=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        name, _size, ftype, _date = self.tree.item(sel[0], "values")
+        info = self.entry_map.get(name, {})
+        if ftype == "目录":
+            self.enter(name)
+        elif ftype == "链接":
+            target = info.get("target") or ""
+            if target:
+                if target.startswith("/"):
+                    new = posixpath.normpath(target)
+                else:
+                    new = posixpath.normpath(posixpath.join(self.path, target))
+                self.path_var.set(new)
+                self.load()
+            else:
+                self.enter(name)
+        elif ftype == "文件":
+            remote = self._remote_path(name)
+            if self._is_text_file(name):
+                TextEditor(self, self.adb, self.serial, remote, name)
+            else:
+                messagebox.showinfo(
+                    "提示",
+                    "这是二进制/非文本文件，不能直接编辑。\n"
+                    "可选中后点“拉取选中项到电脑”，用电脑上的软件打开。",
+                    parent=self)
+
+    TEXT_EXTS = {
+        ".txt", ".conf", ".config", ".ini", ".cfg", ".sh", ".bash", ".rc",
+        ".xml", ".json", ".yaml", ".yml", ".properties", ".prop", ".log",
+        ".md", ".py", ".java", ".c", ".h", ".cpp", ".cc", ".js", ".ts",
+        ".html", ".htm", ".css", ".csv", ".list", ".env", ".service",
+        ".mk", ".gradle", ".toml", ".lua", ".go", ".rs", ".php", ".sql",
+    }
+    TEXT_NAMES = {"readme", "makefile", "dockerfile", "hosts", "fstab"}
+
+    @classmethod
+    def _is_text_file(cls, name):
+        low = name.lower()
+        if low in cls.TEXT_NAMES:
+            return True
+        return posixpath.splitext(low)[1] in cls.TEXT_EXTS
+
+    def enter(self, name):
+        new = posixpath.normpath(posixpath.join(self.path, name))
+        self.path_var.set(new)
+        self.load()
+
+    def go_up(self):
+        if self.path == "/":
+            return
+        parent = posixpath.dirname(self.path.rstrip("/")) or "/"
+        self.path_var.set(parent)
+        self.load()
+
+    def _selected_names(self):
+        return [self.tree.item(i, "values")[0] for i in self.tree.selection()]
+
+    def _remote_path(self, name):
+        if self.path == "/":
+            return "/" + name
+        return self.path.rstrip("/") + "/" + name
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        for b in self._action_buttons:
+            try:
+                b.configure(state=state)
+            except tk.TclError:
+                pass
+
+    # ---------------- 拉取到电脑（支持多选文件/文件夹） ----------------
+    def pull_selected(self):
+        names = self._selected_names()
+        if not names:
+            messagebox.showinfo("提示", "请先选中一个或多个文件/文件夹（Ctrl/Shift 多选）。",
+                                parent=self)
+            return
+        local = filedialog.askdirectory(title="选择保存到的本地文件夹", parent=self)
+        if not local:
+            return
+        self._last_local = local
+        self._set_busy(True)
+        self.status_var.set("正在拉取 %d 项到 %s …" % (len(names), local))
+        threading.Thread(target=self._pull_multi_worker,
+                         args=(names, local), daemon=True).start()
+
+    def _pull_multi_worker(self, names, local):
+        ok = 0
+        for name in names:
+            remote = self._remote_path(name)
+            self.after(0, lambda n=name: self.status_var.set("拉取中：%s" % n))
+            rc, out, err = run_cmd(
+                [self.adb, "-s", self.serial, "pull", remote, local], timeout=1800)
+            if rc == 0:
+                ok += 1
+            else:
+                text = (out + err).strip()
+                self.after(0, lambda n=name, t=text:
+                           self.status_var.set("拉取失败 %s：%s" % (n, t[-100:])))
+        self.after(0, lambda: self._pull_done(ok, len(names), local))
+
+    def _pull_done(self, ok, total, local):
+        self._set_busy(False)
+        self.status_var.set("拉取完成 %d/%d，保存于：%s" % (ok, total, local))
+        if ok == total:
+            if messagebox.askyesno(
+                    "拉取完成", "成功拉取 %d 项。\n保存目录：%s\n\n是否立即打开该目录？"
+                    % (ok, local), parent=self):
+                try:
+                    os.startfile(local)
+                except Exception:
+                    pass
+        else:
+            messagebox.showerror(
+                "部分拉取失败", "成功 %d/%d。\n失败项可能是无权限或路径异常，"
+                "可在状态条查看原因。" % (ok, total), parent=self)
+
+    # ---------------- 推送到设备 ----------------
+    def _push_dest(self):
+        return self.path.rstrip("/") + "/"
+
+    def push_files(self):
+        files = filedialog.askopenfilenames(
+            title="选择要推送到当前目录的文件（可多选）", parent=self)
+        if not files:
+            return
+        self._start_push(list(files), self._push_dest())
+
+    def push_folder(self):
+        folder = filedialog.askdirectory(
+            title="选择要整体推送的文件夹", parent=self)
+        if not folder:
+            return
+        self._start_push([folder], self._push_dest())
+
+    def push_to_other(self):
+        choice = messagebox.askyesnocancel(
+            "选择推送内容",
+            "“是”：选择一个或多个文件\n“否”：选择整个文件夹\n“取消”：放弃",
+            parent=self)
+        if choice is None:
+            return
+        if choice:
+            locals_ = list(filedialog.askopenfilenames(
+                title="选择要推送的文件（可多选）", parent=self))
+        else:
+            folder = filedialog.askdirectory(title="选择要推送的文件夹", parent=self)
+            locals_ = [folder] if folder else []
+        if not locals_:
+            return
+        picker = RemoteDirPicker(self, self.adb, self.serial,
+                                 start=self.path, title="选择推送目标目录")
+        self.wait_window(picker)
+        dest = picker.result
+        if not dest:
+            return
+        self._start_push(locals_, dest.rstrip("/") + "/")
+
+    def _start_push(self, locals_, dest):
+        self._set_busy(True)
+        self.status_var.set("正在推送 %d 项到 %s …" % (len(locals_), dest))
+        threading.Thread(target=self._push_multi_worker,
+                         args=(locals_, dest), daemon=True).start()
+
+    def _push_multi_worker(self, locals_, dest):
+        ok = 0
+        failed = []
+        for local in locals_:
+            name = os.path.basename(local.rstrip("/\\"))
+            self.after(0, lambda n=name: self.status_var.set("推送中：%s" % n))
+            rc, out, err = run_cmd(
+                [self.adb, "-s", self.serial, "push", local, dest], timeout=1800)
+            if rc == 0:
+                ok += 1
+            else:
+                failed.append(name)
+                text = (out + err).strip()
+                self.after(0, lambda n=name, t=text:
+                           self.status_var.set("推送失败 %s：%s" % (n, t[-100:])))
+        self.after(0, lambda: self._push_done(ok, len(locals_), failed, dest))
+
+    def _push_done(self, ok, total, failed, dest):
+        self._set_busy(False)
+        self.load()
+        if ok == total:
+            self.status_var.set("推送完成 %d 项 → %s" % (ok, dest))
+        else:
+            self.status_var.set("推送完成 %d/%d，失败：%s"
+                                % (ok, total, "、".join(failed[:5])))
+            messagebox.showerror("部分推送失败",
+                                 "成功 %d/%d。\n失败：%s"
+                                 % (ok, total, "、".join(failed[:8])), parent=self)
+
+    # ---------------- 设备内复制 / 移动 / 新建 ----------------
+    def copy_to(self):
+        self._copy_move("cp")
+
+    def move_to(self):
+        self._copy_move("mv")
+
+    def _copy_move(self, op):
+        names = self._selected_names()
+        if not names:
+            messagebox.showinfo("提示", "请先选中要复制/移动的文件或文件夹。", parent=self)
+            return
+        picker = RemoteDirPicker(self, self.adb, self.serial, start=self.path,
+                                 title="选择%s目标目录" % ("复制" if op == "cp" else "移动"))
+        self.wait_window(picker)
+        dest = picker.result
+        if not dest:
+            return
+        srcs = []
+        for name in names:
+            src = self._remote_path(name)
+            if dest == src or dest.startswith(src.rstrip("/") + "/"):
+                messagebox.showerror(
+                    "无法操作", "目标目录不能是源本身或其子目录：\n%s" % src, parent=self)
+                return
+            srcs.append(src)
+        self._set_busy(True)
+        self.status_var.set("%s中…" % ("复制" if op == "cp" else "移动"))
+        threading.Thread(target=self._copy_move_worker,
+                         args=(op, srcs, dest), daemon=True).start()
+
+    def _copy_move_worker(self, op, srcs, dest):
+        ok = 0
+        for src in srcs:
+            if op == "cp":
+                cmd = "cp -r %s %s/" % (shlex.quote(src), shlex.quote(dest))
+            else:
+                cmd = "mv %s %s/" % (shlex.quote(src), shlex.quote(dest))
+            rc, out, err = run_cmd(
+                [self.adb, "-s", self.serial, "shell", cmd], timeout=600)
+            if rc == 0:
+                ok += 1
+            else:
+                text = (out + err).strip()
+                self.after(0, lambda s=src, t=text:
+                           self.status_var.set("操作失败 %s：%s" % (s, t[-100:])))
+        self.after(0, lambda: self._copy_move_done(ok, len(srcs), op))
+
+    def _copy_move_done(self, ok, total, op):
+        self._set_busy(False)
+        self.load()
+        self.status_var.set("%s完成 %d/%d" % ("复制" if op == "cp" else "移动", ok, total))
+
+    def mkdir(self):
+        name = simpledialog.askstring("新建文件夹", "文件夹名称：", parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        remote = self._remote_path(name)
+        rc, out, err = run_cmd(
+            [self.adb, "-s", self.serial, "shell",
+             "mkdir -p " + shlex.quote(remote)], timeout=20)
+        if rc == 0:
+            self.load()
+        else:
+            messagebox.showerror("新建失败", (err or out).strip()[-200:], parent=self)
+
+    def open_local(self):
+        if self._last_local and os.path.isdir(self._last_local):
+            try:
+                os.startfile(self._last_local)
+                return
+            except Exception:
+                pass
+        messagebox.showinfo("提示", "还没有拉取过文件。\n先选中文件/文件夹，点“拉取选中到电脑”。",
+                            parent=self)
+
+
+# ----------------------------------------------------------------------------
+# 文本文件编辑器（直接读取 / 写回主板，exec-out 保证换行不被转换）
+# ----------------------------------------------------------------------------
+class TextEditor(tk.Toplevel):
+    def __init__(self, master, adb_path, serial, remote_path, name):
+        super().__init__(master)
+        self.fm = master
+        self.adb = adb_path
+        self.serial = serial
+        self.remote = remote_path
+        self.name = name
+        self.title("编辑 - %s" % name)
+        self.geometry("840x600")
+        self.minsize(560, 420)
+        self.configure(bg="#dde5ee")
+        self._loading = True
+
+        top = ttk.Frame(self, padding=(8, 8, 8, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="远程路径：", font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        ttk.Label(top, text=remote_path, foreground="#6b7a90").pack(side="left", fill="x", expand=True)
+        self.status_var = tk.StringVar(value="读取中…")
+        ttk.Label(top, textvariable=self.status_var, foreground="#1d4ed8").pack(side="right")
+
+        mid = ttk.Frame(self, padding=(8, 0))
+        mid.pack(fill="both", expand=True)
+        self.editor = tk.Text(mid, wrap="none", font=("Consolas", 10),
+                              relief="solid", borderwidth=1, undo=True,
+                              bg="#ffffff", fg="#263247", insertbackground="#1d4ed8",
+                              highlightthickness=1, highlightbackground="#c6d2e1")
+        ys = ttk.Scrollbar(mid, orient="vertical", command=self.editor.yview)
+        xs = ttk.Scrollbar(mid, orient="horizontal", command=self.editor.xview)
+        self.editor.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        self.editor.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+        mid.rowconfigure(0, weight=1)
+        mid.columnconfigure(0, weight=1)
+
+        bot = ttk.Frame(self, padding=(8, 6))
+        bot.pack(fill="x")
+        ttk.Button(bot, text="保存到主板", command=self.save).pack(side="left")
+        ttk.Button(bot, text="重新加载", command=self.load).pack(side="left", padx=6)
+        ttk.Button(bot, text="关闭", command=self.destroy).pack(side="right")
+        ttk.Label(bot, text="保存会直接覆盖主板文件；系统目录需 root。",
+                  foreground="#6b7a90").pack(side="left", padx=10)
+
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.load()
+
+    def load(self):
+        self._loading = True
+        self.status_var.set("读取中…")
+
+        def work():
+            rc, out, err = run_cmd(
+                [self.adb, "-s", self.serial, "exec-out", "cat", self.remote], timeout=30)
+            if rc == 0:
+                self.after(0, self._fill, out or "")
+            else:
+                self.after(0, self._load_fail, (err or out or "读取失败").strip())
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fill(self, text):
+        self.editor.delete("1.0", "end")
+        self.editor.insert("1.0", text)
+        self.editor.edit_reset()
+        self._loading = False
+        self.status_var.set("已加载 %d 字符；编辑后点“保存到主板”" % len(text))
+
+    def _load_fail(self, msg):
+        self._loading = False
+        self.status_var.set("读取失败")
+        messagebox.showerror(
+            "无法读取文件",
+            msg + "\n\n系统文件可能需要 root 权限，可在串口窗点“获取root”后重试。",
+            parent=self)
+
+    def save(self):
+        if self._loading:
+            return
+        content = self.editor.get("1.0", "end-1c")
+        self.status_var.set("保存中…")
+
+        def work():
+            try:
+                p = subprocess.Popen(
+                    [self.adb, "-s", self.serial, "exec-out", "sh", "-c",
+                     "cat > " + shlex.quote(self.remote)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+                _out, err = p.communicate(content.encode("utf-8"), timeout=30)
+                if p.returncode == 0:
+                    self.after(0, self._save_ok)
+                else:
+                    msg = (err or b"").decode("utf-8", "replace").strip()
+                    self.after(0, lambda: self._save_fail(msg))
+            except Exception as e:
+                self.after(0, lambda: self._save_fail(str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _save_ok(self):
+        self.status_var.set("已保存到主板：%s" % self.remote)
+        self.editor.edit_reset()
+        try:
+            self.fm.load()
+        except Exception:
+            pass
+        messagebox.showinfo("保存成功", "文件已写回：\n%s" % self.remote, parent=self)
+
+    def _save_fail(self, msg):
+        self.status_var.set("保存失败")
+        messagebox.showerror(
+            "保存失败",
+            (msg or "未知错误") + "\n\n若为只读/权限错误，请在串口窗点“获取root”后重试。",
+            parent=self)
+
+
+# ----------------------------------------------------------------------------
+# 调试工具箱（外设 / 网络 / 相机 / 文件 / 串口，独立窗口，不挤占主界面）
+# ----------------------------------------------------------------------------
+class ToolboxWindow(tk.Toplevel):
+    def __init__(self, master):
+        super().__init__(master)
+        self.app = master
+        self.title("调试工具箱")
+        self.geometry("940x500")
+        self.minsize(780, 380)
+        self.configure(bg="#dde5ee")
+
+        canvas = tk.Canvas(self, highlightthickness=0, bg="#dde5ee")
+        sb = ttk.Scrollbar(self, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        inner.bind("<Configure>",
+                  lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        def _wheel(e):
+            canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _wheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+
+        inner.columnconfigure(0, weight=1)
+        inner.columnconfigure(1, weight=1)
+        inner.columnconfigure(2, weight=1)
+
+        def col(c, title, items):
+            f = ttk.Frame(inner, padding=10)
+            f.grid(row=0, column=c, sticky="nsew")
+            ttk.Label(f, text=title, font=("Microsoft YaHei UI", 10, "bold")).pack(
+                anchor="w", pady=(0, 6))
+            for text, key in items:
+                ttk.Button(f, text=text,
+                           command=lambda k=key: self.on_click(k)).pack(
+                    fill="x", pady=3)
+
+        col(0, "外设 / 存储 / 文件", [
+            ("USB设备 / 集线器", "usb"),
+            ("U盘 / 移动存储挂载", "storage"),
+            ("USB串口节点查询", "serial"),
+            ("串口调试终端（收发数据）", "serial_term"),
+            ("文件管理器（浏览安卓根目录）", "files"),
+            ("应用管理（卸载/预装）", "app_manager"),
+        ])
+        col(1, "网络", [
+            ("网络 / 网关 / DNS", "net"),
+            ("WiFi / 以太网", "wifi"),
+            ("一键全面体检", "all"),
+        ])
+        col(2, "相机控制（配合投屏）", [
+            ("📷 相机控制台（拍照/录像/切换）", "camera_window"),
+            ("摄像头信息（前/后）", "camera_info"),
+            ("相机照片/视频拉取", "cam_pull"),
+        ])
+
+    def on_click(self, key):
+        if key == "serial_term":
+            self.app.open_serial_terminal()
+        elif key == "camera_window":
+            self.app.open_camera_window()
+        elif key == "app_manager":
+            self.app.open_app_manager()
+        else:
+            self.app.peri_action(key)
+
+
+# ----------------------------------------------------------------------------
+# 串口调试终端（通过 adb 在主板上 stty + cat 读取，echo 写入）
+# ----------------------------------------------------------------------------
+class SerialWindow(tk.Toplevel):
+    def __init__(self, master, adb_path, serial):
+        super().__init__(master)
+        self.app = master
+        self.adb = adb_path
+        self.serial = serial
+        self.title("串口调试 - %s" % serial)
+        self.configure(bg="#dde5ee")
+        self.minsize(880, 520)
+        try:
+            sw0, sh0 = self.winfo_screenwidth(), self.winfo_screenheight()
+            wl0, wt0, wr0, wb0 = self.app._work_area(sw0, sh0)
+            aw0, ah0 = wr0 - wl0, wb0 - wt0
+            w0 = min(1000, aw0 - 16)
+            h0 = min(600, ah0 - 12)
+            self.geometry("%dx%d+%d+%d" % (
+                w0, h0, wl0 + max(0, (aw0 - w0) // 2), wt0 + 4))
+        except Exception:
+            self.geometry("1000x600")
+        self.proc = None
+        self.reader_thread = None
+        self.q = queue.Queue()
+        self.devices = []
+        self.chunks = []          # (时间戳, 原始字节, "rx"/"tx")
+        self.tx_history = []
+        self.hist_idx = -1
+        self.rx_bytes = 0
+        self.tx_bytes = 0
+        self.cycle_running = False
+        self.cycle_timer = None
+        self._next_due = {}
+        self._preset_rows = []
+        self.presets = list(self.app.cfg.get("serial_presets", []) or [])
+        self._preset_save_timer = None
+
+        # 顶部：连接参数（紧凑两行）
+        top1 = ttk.Frame(self, padding=(10, 6, 10, 1))
+        top1.pack(fill="x")
+        ttk.Label(top1, text="节点").pack(side="left")
+        self.dev_var = tk.StringVar()
+        self.dev_combo = ttk.Combobox(top1, textvariable=self.dev_var, width=14, state="readonly")
+        self.dev_combo.pack(side="left", padx=(3, 6))
+        ttk.Button(top1, text="刷新", command=self.refresh_nodes).pack(side="left")
+        ttk.Label(top1, text="波特率").pack(side="left", padx=(10, 3))
+        self.baud_var = tk.StringVar(value="115200")
+        ttk.Combobox(top1, textvariable=self.baud_var, width=7, state="readonly",
+                     values=["9600", "19200", "38400", "57600", "115200",
+                             "230400", "460800", "921600"]).pack(side="left")
+        self.btn_open = ttk.Button(top1, text="打开串口", command=self.toggle_open)
+        self.btn_open.pack(side="left", padx=10)
+        ttk.Button(top1, text="获取root", command=self.try_root).pack(side="right")
+
+        top2 = ttk.Frame(self, padding=(10, 1, 10, 4))
+        top2.pack(fill="x")
+        ttk.Label(top2, text="数据位").pack(side="left")
+        self.data_bits_var = tk.StringVar(value="8")
+        ttk.Combobox(top2, textvariable=self.data_bits_var, width=4, state="readonly",
+                     values=["8", "7"]).pack(side="left", padx=(3, 10))
+        ttk.Label(top2, text="校验").pack(side="left")
+        self.parity_var = tk.StringVar(value="None")
+        ttk.Combobox(top2, textvariable=self.parity_var, width=6, state="readonly",
+                     values=["None", "Even", "Odd"]).pack(side="left", padx=(3, 10))
+        ttk.Label(top2, text="停止位").pack(side="left")
+        self.stop_bits_var = tk.StringVar(value="1")
+        ttk.Combobox(top2, textvariable=self.stop_bits_var, width=4, state="readonly",
+                     values=["1", "2"]).pack(side="left", padx=(3, 10))
+        ttk.Label(top2, text="参数在“打开串口”时生效", foreground="#8a97a8").pack(side="left")
+
+        # 底部状态栏（先 pack，固定在最下）
+        statusbar = ttk.Frame(self, style="Bar.TFrame")
+        statusbar.pack(side="bottom", fill="x")
+        self.port_status_var = tk.StringVar(value="串口未打开")
+        ttk.Label(statusbar, textvariable=self.port_status_var,
+                  style="Status.TLabel", padding=(8, 3)).pack(side="left")
+        self.tx_count_var = tk.StringVar(value="Tx: 0 字节")
+        ttk.Label(statusbar, textvariable=self.tx_count_var,
+                  style="Status.TLabel", padding=(8, 3)).pack(side="right")
+
+        # 主体：左发送 / 右接收
+        main = ttk.Frame(self, padding=(10, 2, 10, 4))
+        main.pack(fill="both", expand=True)
+
+        # ===== 左栏：发送（单条 + 多条循环/预设）=====
+        left = ttk.Frame(main)
+        left.pack(side="left", fill="y")
+        nb = ttk.Notebook(left)
+        nb.pack(fill="both", expand=True)
+
+        # —— 单条发送页 ——
+        tab_single = ttk.Frame(nb, padding=6)
+        nb.add(tab_single, text="单条发送")
+        opt = ttk.Frame(tab_single)
+        opt.pack(fill="x")
+        self.tx_mode = tk.StringVar(value="ASCII")
+        ttk.Radiobutton(opt, text="ASCII", variable=self.tx_mode,
+                        value="ASCII").pack(side="left")
+        ttk.Radiobutton(opt, text="HEX", variable=self.tx_mode,
+                        value="HEX").pack(side="left", padx=(6, 0))
+        ttk.Label(opt, text="行尾").pack(side="left", padx=(10, 2))
+        self.nl_var = tk.StringVar(value="CRLF")
+        ttk.Combobox(opt, textvariable=self.nl_var, width=5, state="readonly",
+                     values=["无", "CR", "LF", "CRLF"]).pack(side="left")
+        self.clear_after_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="发送后清空",
+                        variable=self.clear_after_var).pack(side="left", padx=8)
+
+        ttk.Label(tab_single, text="Ctrl+Enter 发送 · Enter 换行 · ↑↓ 历史",
+                  foreground="#8a97a8").pack(anchor="w", pady=(5, 2))
+
+        txwrap = ttk.Frame(tab_single)
+        txwrap.pack(fill="x")
+        self.send_text = tk.Text(txwrap, height=6, font=("Consolas", 10),
+                                 wrap="word", relief="solid", borderwidth=1,
+                                 bg="#ffffff", fg="#263247", insertbackground="#1d4ed8",
+                                 highlightthickness=1, highlightbackground="#c6d2e1")
+        sb2 = ttk.Scrollbar(txwrap, orient="vertical", command=self.send_text.yview)
+        self.send_text.configure(yscrollcommand=sb2.set)
+        self.send_text.pack(side="left", fill="x", expand=True)
+        sb2.pack(side="right", fill="y")
+        self.send_text.bind("<Control-Return>", lambda e: self.send_data())
+        self.send_text.bind("<Up>", self._hist_up)
+        self.send_text.bind("<Down>", self._hist_down)
+
+        btnrow = ttk.Frame(tab_single)
+        btnrow.pack(fill="x", pady=(6, 0))
+        ttk.Button(btnrow, text="清空历史", command=self.clear_history).pack(side="left")
+        ttk.Button(btnrow, text="发送", command=self.send_data).pack(side="right")
+
+        ttk.Label(tab_single, text="发送历史（双击回填到输入框）",
+                  foreground="#8a97a8").pack(anchor="w", pady=(8, 2))
+        hist_wrap = ttk.Frame(tab_single)
+        hist_wrap.pack(fill="both", expand=True)
+        self.hist_list = tk.Listbox(
+            hist_wrap, height=6, font=("Consolas", 9), relief="solid", borderwidth=1,
+            bg="#ffffff", fg="#334155", highlightthickness=1,
+            highlightbackground="#c6d2e1", activestyle="none")
+        hsb = ttk.Scrollbar(hist_wrap, orient="vertical", command=self.hist_list.yview)
+        self.hist_list.configure(yscrollcommand=hsb.set)
+        self.hist_list.pack(side="left", fill="both", expand=True)
+        hsb.pack(side="right", fill="y")
+        self.hist_list.bind("<Double-Button-1>", self._on_hist_pick)
+
+        # —— 多条循环 / 预设页 ——
+        tab_cycle = ttk.Frame(nb, padding=6)
+        nb.add(tab_cycle, text="多条循环/预设")
+        cyc_bar = ttk.Frame(tab_cycle)
+        cyc_bar.pack(fill="x")
+        ttk.Button(cyc_bar, text="＋添加", command=self.add_preset_row).pack(side="left")
+        ttk.Button(cyc_bar, text="保存", command=self.save_presets).pack(side="left", padx=4)
+        self.cycle_btn = ttk.Button(cyc_bar, text="▶开始循环", command=self.toggle_cycle)
+        self.cycle_btn.pack(side="left")
+        ttk.Label(tab_cycle, text="勾选后按各自周期轮流发送，指令自动保存",
+                  foreground="#8a97a8").pack(anchor="w", pady=(4, 2))
+
+        list_wrap = ttk.Frame(tab_cycle)
+        list_wrap.pack(fill="both", expand=True)
+        self.preset_canvas = tk.Canvas(list_wrap, highlightthickness=0, bg="#f4f7fb")
+        psb = ttk.Scrollbar(list_wrap, orient="vertical", command=self.preset_canvas.yview)
+        self.preset_canvas.configure(yscrollcommand=psb.set)
+        psb.pack(side="right", fill="y")
+        self.preset_canvas.pack(side="left", fill="both", expand=True)
+        self.preset_rows_frame = ttk.Frame(self.preset_canvas)
+        self._preset_win = self.preset_canvas.create_window(
+            (0, 0), window=self.preset_rows_frame, anchor="nw")
+        self.preset_rows_frame.bind(
+            "<Configure>",
+            lambda e: self.preset_canvas.configure(scrollregion=self.preset_canvas.bbox("all")))
+        self.preset_canvas.bind(
+            "<Configure>",
+            lambda e: self.preset_canvas.itemconfig(self._preset_win, width=e.width))
+
+        # ===== 右栏：接收区 =====
+        right = ttk.Frame(main)
+        right.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        rxbar1 = ttk.Frame(right)
+        rxbar1.pack(fill="x", pady=(0, 2))
+        self.rx_mode = tk.StringVar(value="ASCII")
+        ttk.Radiobutton(rxbar1, text="ASCII", variable=self.rx_mode,
+                        value="ASCII", command=self._rerender).pack(side="left")
+        ttk.Radiobutton(rxbar1, text="HEX", variable=self.rx_mode,
+                        value="HEX", command=self._rerender).pack(side="left", padx=(6, 0))
+        self.ts_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(rxbar1, text="时间戳", variable=self.ts_var,
+                        command=self._rerender).pack(side="left", padx=8)
+        self.autoscroll_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(rxbar1, text="自动滚动",
+                        variable=self.autoscroll_var).pack(side="left")
+        self.rx_count_var = tk.StringVar(value="Rx: 0 字节")
+        ttk.Label(rxbar1, textvariable=self.rx_count_var,
+                  foreground="#15803d").pack(side="right")
+
+        rxbar2 = ttk.Frame(right)
+        rxbar2.pack(fill="x", pady=(0, 3))
+        ttk.Button(rxbar2, text="保存日志", command=self.save_log).pack(side="right")
+        ttk.Button(rxbar2, text="清空接收", command=self.clear_recv).pack(
+            side="right", padx=(0, 6))
+
+        mid = ttk.Frame(right)
+        mid.pack(fill="both", expand=True)
+        self.recv = tk.Text(mid, height=12, bg="#eef2f7", fg="#334155",
+                            insertbackground="#334155", font=("Consolas", 10),
+                            wrap="word", relief="flat", padx=8, pady=6)
+        sb = ttk.Scrollbar(mid, orient="vertical", command=self.recv.yview)
+        self.recv.configure(yscrollcommand=sb.set)
+        self.recv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.recv.tag_config("rx", foreground="#15803d")
+        self.recv.tag_config("tx", foreground="#1d4ed8")
+        self.recv.tag_config("err", foreground="#dc2626")
+        self.recv.tag_config("info", foreground="#8a97a8")
+        self.recv.configure(state="disabled")
+
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(100, self._poll_queue)
+        self.refresh_nodes()
+        self._load_preset_rows()
+        self._refresh_hist_list()
+        self._append("选择节点和波特率后点“打开串口”；无权限点“获取root”。", "info")
+
+    def refresh_nodes(self):
+        def work():
+            rc, out, err = run_cmd(
+                [self.adb, "-s", self.serial, "shell",
+                 "ls /dev/ttyUSB* /dev/ttyACM* /dev/ttyS* 2>/dev/null"], timeout=10)
+            nodes = [l.strip() for l in (out or "").splitlines() if l.strip().startswith("/dev/")]
+            self.after(0, self._fill_nodes, nodes)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fill_nodes(self, nodes):
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self.devices = nodes
+        self.dev_combo["values"] = nodes
+        if nodes:
+            pref = next((n for n in nodes if "ttyUSB" in n or "ttyACM" in n), nodes[0])
+            self.dev_var.set(pref)
+        else:
+            self.dev_var.set("")
+            self._append("未发现 ttyUSB/ttyACM/ttyS 节点（未插串口设备或驱动未绑定）。\n", "err")
+
+    def toggle_open(self):
+        if self.proc is not None:
+            self.close_port()
+        else:
+            self.open_port()
+
+    def open_port(self):
+        dev = self.dev_var.get().strip()
+        baud = self.baud_var.get().strip() or "115200"
+        if not dev:
+            messagebox.showwarning("提示", "请先选择串口节点。", parent=self)
+            return
+        cs = "cs8" if self.data_bits_var.get() == "8" else "cs7"
+        parity = {"None": "-parenb", "Even": "parenb -parodd",
+                  "Odd": "parenb parodd"}.get(self.parity_var.get(), "-parenb")
+        stop = "cstopb" if self.stop_bits_var.get() == "2" else "-cstopb"
+        cmd = "stty -F %s %s %s %s %s raw -echo 2>&1; cat %s" % (
+            dev, baud, cs, parity, stop, dev)
+        try:
+            self.proc = subprocess.Popen(
+                [self.adb, "-s", self.serial, "shell", cmd],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                bufsize=0, creationflags=NO_WINDOW)
+        except Exception as e:
+            self._append("打开失败：%s\n" % e, "err")
+            return
+        self.btn_open.configure(text="关闭串口")
+        self.port_status_var.set("已打开 %s @ %s（%s/%s/%s）" % (
+            dev, baud, self.data_bits_var.get(),
+            self.parity_var.get(), self.stop_bits_var.get()))
+        self._append("已打开 %s @ %s（%s/%s/%s raw 模式）\n" % (
+            dev, baud, self.data_bits_var.get(),
+            self.parity_var.get(), self.stop_bits_var.get()), "rx")
+        self.reader_thread = threading.Thread(target=self._reader, daemon=True)
+        self.reader_thread.start()
+
+    def _reader(self):
+        try:
+            while self.proc is not None:
+                chunk = self.proc.stdout.read(256)
+                if not chunk:
+                    break
+                self.q.put(chunk)
+        except Exception:
+            pass
+
+    def _poll_queue(self):
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
+            while True:
+                data = self.q.get_nowait()
+                self._add_chunk(data, "rx")
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_queue)
+
+    # ---------- 接收渲染 ----------
+    def _fmt_body(self, data):
+        if self.rx_mode.get() == "HEX":
+            return " ".join("%02X" % b for b in data)
+        return data.decode("utf-8", "replace")
+
+    def _add_chunk(self, data, direction):
+        ts = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        self.chunks.append((ts, bytes(data), direction))
+        if len(self.chunks) > 3000:
+            self.chunks = self.chunks[-2000:]
+        if direction == "rx":
+            self.rx_bytes += len(data)
+            self.rx_count_var.set("Rx: %d 字节" % self.rx_bytes)
+        else:
+            self.tx_bytes += len(data)
+            self.tx_count_var.set("Tx: %d 字节" % self.tx_bytes)
+        self._insert_chunk(ts, data, direction)
+
+    def _insert_chunk(self, ts, data, direction):
+        body = self._fmt_body(data)
+        prefix = "→ " if direction == "tx" else "← "
+        if self.ts_var.get():
+            line = "[%s] %s%s" % (ts, prefix, body)
+        else:
+            line = prefix + body
+        self.recv.configure(state="normal")
+        self.recv.insert("end", line, "tx" if direction == "tx" else "rx")
+        self.recv.configure(state="disabled")
+        if self.autoscroll_var.get():
+            self.recv.see("end")
+
+    def _rerender(self):
+        self.recv.configure(state="normal")
+        self.recv.delete("1.0", "end")
+        for ts, data, direction in self.chunks:
+            body = self._fmt_body(data)
+            prefix = "→ " if direction == "tx" else "← "
+            if self.ts_var.get():
+                line = "[%s] %s%s" % (ts, prefix, body)
+            else:
+                line = prefix + body
+            self.recv.insert("end", line, "tx" if direction == "tx" else "rx")
+        self.recv.configure(state="disabled")
+        if self.autoscroll_var.get():
+            self.recv.see("end")
+
+    def clear_recv(self):
+        self.chunks = []
+        self.recv.configure(state="normal")
+        self.recv.delete("1.0", "end")
+        self.recv.configure(state="disabled")
+
+    def save_log(self):
+        path = filedialog.asksaveasfilename(
+            title="保存串口日志", defaultextension=".txt",
+            initialfile="串口日志_%s.txt" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")], parent=self)
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.recv.get("1.0", "end-1c"))
+            self._append_err("日志已保存：%s" % path)
+        except Exception as e:
+            messagebox.showerror("保存失败", str(e), parent=self)
+
+    # ---------- 发送历史 ----------
+    def _hist_up(self, event):
+        if self.send_text.index("insert").split(".")[0] != "1" or not self.tx_history:
+            return
+        if self.hist_idx == -1:
+            self.hist_idx = len(self.tx_history) - 1
+        elif self.hist_idx > 0:
+            self.hist_idx -= 1
+        self.send_text.delete("1.0", "end")
+        self.send_text.insert("1.0", self.tx_history[self.hist_idx])
+        return "break"
+
+    def _hist_down(self, event):
+        if self.send_text.index("insert").split(".")[0] != "1" or self.hist_idx == -1:
+            return
+        self.hist_idx += 1
+        self.send_text.delete("1.0", "end")
+        if self.hist_idx >= len(self.tx_history):
+            self.hist_idx = -1
+        else:
+            self.send_text.insert("1.0", self.tx_history[self.hist_idx])
+        return "break"
+
+    def _refresh_hist_list(self):
+        try:
+            self.hist_list.delete(0, "end")
+            if not self.tx_history:
+                self.hist_list.insert("end", "（暂无发送历史）")
+                self.hist_list.itemconfig(0, fg="#9aa7b8")
+                return
+            for item in reversed(self.tx_history[-50:]):
+                one = item.replace("\r", "\\r").replace("\n", "\\n")
+                self.hist_list.insert("end", one[:120])
+        except Exception:
+            pass
+
+    def _on_hist_pick(self, event=None):
+        sel = self.hist_list.curselection()
+        if not sel:
+            return
+        idx = len(self.tx_history) - 1 - sel[0]
+        if 0 <= idx < len(self.tx_history):
+            self.send_text.delete("1.0", "end")
+            self.send_text.insert("1.0", self.tx_history[idx])
+            self.send_text.focus_set()
+
+    def clear_history(self):
+        self.tx_history = []
+        self.hist_idx = -1
+        self._refresh_hist_list()
+
+    def _encode_payload(self, text):
+        """按当前 ASCII/HEX 与行尾设置编码，返回 (raw_bytes, payload_str, error)。"""
+        if self.tx_mode.get() == "HEX":
+            cleaned = re.sub(r"[^0-9a-fA-F]", "", text)
+            if len(cleaned) % 2 != 0:
+                return None, None, "HEX 字节数必须为偶数，例如：01 03 00 00 00 02"
+            raw = bytes.fromhex(cleaned)
+            payload = "".join("\\x%02x" % b for b in raw)
+            return raw, payload, None
+        suffix = {"无": "", "CR": "\r", "LF": "\n", "CRLF": "\r\n"}[self.nl_var.get()]
+        raw = (text + suffix).encode("utf-8")
+        return raw, text + suffix, None
+
+    def _write_worker(self, payload, dev):
+        # 用 printf 写入设备节点；shlex.quote 保证特殊字符安全
+        cmd = "printf '%s' " + shlex.quote(payload) + " > " + dev
+        rc, out, err = run_cmd([self.adb, "-s", self.serial, "shell", cmd], timeout=10)
+        if rc != 0:
+            msg = (err or out).strip()[-160:]
+            self.after(0, lambda: self._append_err("发送失败：%s" % msg))
+
+    def _transmit(self, text, record_history=False, clear=False, silent=False):
+        """发送一条文本；silent=True 用于循环/预设，不弹模态框、不清空输入框。"""
+        if self.proc is None:
+            if not silent:
+                messagebox.showinfo("提示", "请先打开串口。", parent=self)
+            return False
+        if not text or not text.strip():
+            return False
+        raw, payload, err = self._encode_payload(text)
+        if err:
+            if not silent:
+                messagebox.showerror("HEX 格式错误", err, parent=self)
+            else:
+                self._append_err(err)
+            return False
+        if record_history and text not in self.tx_history:
+            self.tx_history.append(text)
+            self.hist_idx = len(self.tx_history)
+            self._refresh_hist_list()
+        self._add_chunk(raw, "tx")
+        dev = self.dev_var.get().strip()
+        threading.Thread(target=self._write_worker, args=(payload, dev), daemon=True).start()
+        if clear:
+            self.send_text.delete("1.0", "end")
+        return True
+
+    def send_data(self):
+        text = self.send_text.get("1.0", "end-1c")
+        self._transmit(text, record_history=True,
+                       clear=self.clear_after_var.get())
+
+    # ---------------- 多条预设 / 周期循环 ----------------
+    def _load_preset_rows(self):
+        for p in (self.app.cfg.get("serial_presets") or []):
+            self._add_preset_row(p)
+
+    def _add_preset_row(self, data=None):
+        data = data or {}
+        row = {}
+        card = ttk.Frame(self.preset_rows_frame)
+        card.pack(fill="x", pady=3)
+
+        line1 = ttk.Frame(card)
+        line1.pack(fill="x")
+        en = tk.BooleanVar(value=bool(data.get("enabled", True)))
+        ttk.Checkbutton(line1, variable=en,
+                        command=self._schedule_save_presets).pack(side="left")
+        cmd_var = tk.StringVar(value=data.get("cmd", ""))
+        ent = ttk.Entry(line1, textvariable=cmd_var)
+        ent.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ttk.Button(line1, text="删除", width=4,
+                   command=lambda: self._remove_preset_row(row)).pack(side="left")
+
+        line2 = ttk.Frame(card)
+        line2.pack(fill="x", pady=(3, 0))
+        ttk.Label(line2, text="周期(ms)").pack(side="left")
+        iv = tk.StringVar(value=str(data.get("interval", 1000)))
+        ttk.Entry(line2, textvariable=iv, width=8).pack(side="left", padx=(4, 10))
+        ttk.Button(line2, text="立即发送", width=8,
+                   command=lambda: self._send_preset_now(row)).pack(side="left")
+
+        row.update(frame=card, en=en, cmd=cmd_var, iv=iv, entry=ent)
+        self._preset_rows.append(row)
+        cmd_var.trace_add("write", lambda *_: self._schedule_save_presets())
+        iv.trace_add("write", lambda *_: self._schedule_save_presets())
+        return row
+
+    def add_preset_row(self):
+        row = self._add_preset_row({"cmd": "", "interval": 1000, "enabled": True})
+        try:
+            row["entry"].focus_set()
+        except Exception:
+            pass
+        self._schedule_save_presets()
+
+    def _remove_preset_row(self, row):
+        try:
+            row["frame"].destroy()
+        except Exception:
+            pass
+        if row in self._preset_rows:
+            self._preset_rows.remove(row)
+        self._schedule_save_presets()
+
+    def _send_preset_now(self, row):
+        cmd = row["cmd"].get().strip()
+        if cmd:
+            self._transmit(cmd, silent=True)
+
+    def _collect_presets(self):
+        out = []
+        for r in self._preset_rows:
+            cmd = r["cmd"].get().strip()
+            if not cmd:
+                continue
+            try:
+                iv = max(50, int(float(r["iv"].get())))
+            except Exception:
+                iv = 1000
+            out.append({"cmd": cmd, "interval": iv,
+                        "enabled": bool(r["en"].get())})
+        self.presets = out
+        return out
+
+    def _schedule_save_presets(self):
+        if self._preset_save_timer is not None:
+            try:
+                self.after_cancel(self._preset_save_timer)
+            except Exception:
+                pass
+        self._preset_save_timer = self.after(500, self.save_presets)
+
+    def save_presets(self):
+        presets = self._collect_presets()
+        try:
+            self.app.cfg["serial_presets"] = presets
+            save_config(self.app.cfg)
+            self.port_status_var.set("预设已保存（%d 条）" % len(presets))
+        except Exception as e:
+            self._append_err("保存预设失败：%s" % e)
+
+    def toggle_cycle(self):
+        if self.cycle_running:
+            self.stop_cycle()
+        else:
+            self.start_cycle()
+
+    def start_cycle(self):
+        if self.proc is None:
+            messagebox.showinfo("提示", "请先打开串口。", parent=self)
+            return
+        presets = self._collect_presets()
+        enabled = [p for p in presets if p.get("enabled")]
+        if not enabled:
+            messagebox.showinfo("提示", "请先添加并勾选至少一条有效指令。", parent=self)
+            return
+        self.cycle_running = True
+        self.cycle_btn.configure(text="■ 停止循环")
+        now = time.time() * 1000
+        self._next_due = {}
+        for i, p in enumerate(presets):
+            if p.get("enabled"):
+                self._next_due[i] = now  # 第一轮立即发送
+        self._cycle_tick()
+
+    def stop_cycle(self):
+        self.cycle_running = False
+        if self.cycle_timer is not None:
+            try:
+                self.after_cancel(self.cycle_timer)
+            except Exception:
+                pass
+            self.cycle_timer = None
+        try:
+            self.cycle_btn.configure(text="▶ 开始循环")
+        except Exception:
+            pass
+        try:
+            self.port_status_var.set("循环发送已停止")
+        except Exception:
+            pass
+
+    def _cycle_tick(self):
+        if not self.cycle_running:
+            return
+        now = time.time() * 1000
+        for i, p in enumerate(self.presets):
+            if not p.get("enabled") or not p.get("cmd"):
+                continue
+            if now >= self._next_due.get(i, 0):
+                self._transmit(p["cmd"], silent=True)
+                self._next_due[i] = now + max(50, int(p.get("interval", 1000)))
+        self.cycle_timer = self.after(100, self._cycle_tick)
+
+    def try_root(self):
+        self._append("正在请求 adb root，若网络 ADB 短暂断开属正常，主界面会自动重连。\n", "err")
+        threading.Thread(target=lambda: run_cmd(
+            [self.adb, "-s", self.serial, "root"], timeout=15), daemon=True).start()
+
+    def close_port(self):
+        try:
+            self.stop_cycle()
+        except Exception:
+            pass
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+            self.proc = None
+        self.btn_open.configure(text="打开串口")
+        self.port_status_var.set("串口未打开")
+        self._append("串口已关闭。\n", "err")
+
+    def _append(self, text, tag="err"):
+        self.recv.configure(state="normal")
+        self.recv.insert("end", text, tag)
+        self.recv.configure(state="disabled")
+        if self.autoscroll_var.get():
+            self.recv.see("end")
+
+    def _append_err(self, text):
+        self._append(text, "err")
+
+    def on_close(self):
+        try:
+            self.stop_cycle()
+        except Exception:
+            pass
+        self.close_port()
+        self.destroy()
+
+
+# ----------------------------------------------------------------------------
+# 相机控制台（拍照 / 录像 / 停止 / 前后切换；动态定位控件坐标点击）
+# ----------------------------------------------------------------------------
+class CameraWindow(tk.Toplevel):
+    CAM_PKG = "com.android.camera2"
+
+    def __init__(self, master, adb_path, serial):
+        super().__init__(master)
+        self.app = master
+        self.adb = adb_path
+        self.serial = serial
+        self.title("相机控制台 - %s" % serial)
+        self.geometry("700x660")
+        self.minsize(640, 580)
+        self.configure(bg="#dde5ee")
+        self.busy = False
+        self.mode = None          # photo / video
+        self.facing = None        # 0 后 / 1 前
+        self.recording = False
+        self.buttons = []
+
+        top = ttk.LabelFrame(self, text="相机状态", padding=(10, 6))
+        top.pack(fill="x", padx=10, pady=(10, 6))
+        head = ttk.Frame(top)
+        head.pack(fill="x")
+        self.result_var = tk.StringVar(value="就绪：点击下方按钮，操作是否成功会在此明确提示。")
+        self.result_label = tk.Label(
+            head, textvariable=self.result_var,
+            font=("Microsoft YaHei UI", 10, "bold"), fg="#475569", anchor="w")
+        self.result_label.pack(side="left", fill="x", expand=True)
+        ttk.Button(head, text="刷新状态", command=self.refresh_state).pack(side="right")
+        self.state_var = tk.StringVar(value="尚未读取到相机界面。")
+        ttk.Label(top, textvariable=self.state_var,
+                  font=("Microsoft YaHei UI", 9), foreground="#64748b").pack(
+            anchor="w", pady=(3, 0))
+
+        grid = ttk.Frame(self, padding=(10, 0))
+        grid.pack(fill="x")
+        actions = [
+            ("打开拍照界面", self.open_photo, "正在打开拍照界面…"),
+            ("打开录像界面", self.open_video, "正在打开录像界面…"),
+            ("📷 拍照", self.take_photo, "正在拍照…"),
+            ("● 开始录像", self.start_record, "正在开始录像…"),
+            ("■ 停止录像", self.stop_record, "正在停止录像…"),
+            ("🔄 切换前/后摄像头", self.switch_camera, "正在切换摄像头…"),
+        ]
+        for i, (text, fn, busy) in enumerate(actions):
+            r, c = divmod(i, 2)
+            b = ttk.Button(grid, text=text,
+                           command=lambda f=fn, bz=busy: self._run(f, bz))
+            b.grid(row=r, column=c, padx=4, pady=4, sticky="ew")
+            self.buttons.append(b)
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+
+        # ---- 设备照片/视频列表（勾选后拉取）----
+        media = ttk.LabelFrame(self, text="设备照片 / 视频（按住 Ctrl 多选，再拉取到电脑）",
+                               padding=(8, 6))
+        media.pack(fill="x", padx=10, pady=(4, 4))
+        mbar1 = ttk.Frame(media)
+        mbar1.pack(fill="x")
+        ttk.Label(mbar1, text="目录").pack(side="left")
+        self.media_dir_var = tk.StringVar(value="/sdcard/DCIM/Camera")
+        self.media_dir_cb = ttk.Combobox(
+            mbar1, textvariable=self.media_dir_var, width=30,
+            values=["/sdcard/DCIM/Camera", "/sdcard/Pictures", "/sdcard/Movies",
+                    "/sdcard/AD_VIDEO", "/sdcard/Download"])
+        self.media_dir_cb.pack(side="left", padx=(4, 6))
+        self.media_dir_cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_media())
+        self.media_dir_cb.bind("<Return>", lambda e: self.refresh_media())
+        self.btn_media_refresh = ttk.Button(mbar1, text="刷新列表",
+                                            command=self.refresh_media)
+        self.btn_media_refresh.pack(side="left")
+        ttk.Button(mbar1, text="在文件管理器打开",
+                   command=self.open_in_file_manager).pack(side="left", padx=6)
+        self.media_stat_var = tk.StringVar(value="")
+        ttk.Label(mbar1, textvariable=self.media_stat_var,
+                  foreground="#64748b").pack(side="right")
+
+        mbar2 = ttk.Frame(media)
+        mbar2.pack(fill="x", pady=(6, 0))
+        self.btn_select_all = ttk.Button(mbar2, text="全选", command=self.select_all_media)
+        self.btn_select_all.pack(side="left")
+        self.btn_pull_sel = ttk.Button(mbar2, text="拉取选中到电脑",
+                                       command=self.pull_selected_media)
+        self.btn_pull_sel.pack(side="left", padx=6)
+        self.btn_pull_all = ttk.Button(mbar2, text="拉取当前目录全部",
+                                       command=self.pull_all_media)
+        self.btn_pull_all.pack(side="left")
+
+        mwrap = ttk.Frame(media)
+        mwrap.pack(fill="x", pady=(6, 0))
+        mcols = ("name", "size", "time", "status")
+        self.media_tree = ttk.Treeview(mwrap, columns=mcols, show="headings",
+                                       height=5, selectmode="extended")
+        self.media_tree.heading("name", text="文件名")
+        self.media_tree.heading("size", text="大小")
+        self.media_tree.heading("time", text="修改时间")
+        self.media_tree.heading("status", text="状态")
+        self.media_tree.column("name", width=300, anchor="w")
+        self.media_tree.column("size", width=80, anchor="e", stretch=False)
+        self.media_tree.column("time", width=130, anchor="center", stretch=False)
+        self.media_tree.column("status", width=120, anchor="center", stretch=False)
+        msb = ttk.Scrollbar(mwrap, orient="vertical", command=self.media_tree.yview)
+        self.media_tree.configure(yscrollcommand=msb.set)
+        self.media_tree.grid(row=0, column=0, sticky="ew")
+        msb.grid(row=0, column=1, sticky="ns")
+        mwrap.columnconfigure(0, weight=1)
+
+        bottom = ttk.Frame(self, padding=(10, 2))
+        bottom.pack(fill="x")
+        ttk.Button(bottom, text="关闭相机", command=self.close_camera).pack(side="right")
+
+        logf = ttk.LabelFrame(self, text="操作日志", padding=6)
+        logf.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+        self.logbox = tk.Text(logf, height=8, bg="#eef2f7", fg="#334155",
+                              font=("Consolas", 9), relief="flat", padx=6, pady=4)
+        self.logbox.pack(fill="both", expand=True)
+        self.logbox.configure(state="disabled")
+
+        self.media_loading = False
+        self.after(300, self.refresh_state)
+        self.after(500, self.refresh_media)
+
+    # ---------- 设备媒体列表 / 拉取 ----------
+    def _fmt_size(self, n):
+        try:
+            n = float(n)
+        except (TypeError, ValueError):
+            return ""
+        if n >= 1024 * 1024 * 1024:
+            return "%.2f GB" % (n / 1024 / 1024 / 1024)
+        if n >= 1024 * 1024:
+            return "%.1f MB" % (n / 1024 / 1024)
+        if n >= 1024:
+            return "%.1f KB" % (n / 1024)
+        return "%d B" % n
+
+    def _list_media_names(self, remote_dir):
+        """返回目录下文件名集合（用于录像封装等待）。"""
+        rc, out, err = self._shell(
+            "ls -1 %s/ 2>/dev/null" % shlex.quote(remote_dir.rstrip("/")),
+            timeout=12)
+        names = set()
+        for line in (out or "").splitlines():
+            n = line.strip()
+            if n and n not in (".", ".."):
+                names.add(n)
+        return names
+
+    def refresh_media(self):
+        if self.media_loading:
+            return
+        remote_dir = self.media_dir_var.get().strip()
+        if not remote_dir:
+            return
+        self.media_loading = True
+        self.btn_media_refresh.configure(state="disabled")
+        self.media_stat_var.set("正在读取…")
+        threading.Thread(target=self._media_worker, args=(remote_dir,),
+                        daemon=True).start()
+
+    def _media_worker(self, remote_dir):
+        try:
+            rc, out, err = self._shell(
+                "ls -lt %s/ 2>/dev/null" % shlex.quote(remote_dir.rstrip("/")),
+                timeout=20)
+            items = []
+            for line in (out or "").splitlines():
+                if not line or line.startswith("total"):
+                    continue
+                # Android toybox：权限 链接 属主 属组 大小 日期 时间 名称（共8列）
+                parts = line.split(None, 7)
+                if len(parts) < 8 or parts[0].startswith("d"):
+                    continue
+                size = parts[4] if parts[4].isdigit() else 0
+                mtime = "%s %s" % (parts[5], parts[6])
+                name = parts[7].strip()
+                if name in (".", ".."):
+                    continue
+                is_tmp = name.lower().endswith(".tmp")
+                items.append({
+                    "name": name,
+                    "size": size,
+                    "time": mtime,
+                    "tmp": is_tmp,
+                    "path": remote_dir.rstrip("/") + "/" + name,
+                })
+            self.after(0, lambda: self._render_media(items, remote_dir))
+        except Exception as e:
+            self.after(0, lambda: self._media_fail(str(e)))
+        finally:
+            self.after(0, self._media_done)
+
+    def _render_media(self, items, remote_dir):
+        try:
+            if not self.winfo_exists():
+                return
+            self.media_tree.delete(*self.media_tree.get_children())
+            n_tmp = 0
+            for it in items:
+                status = "录像未完成(.tmp)" if it["tmp"] else "可拉取"
+                if it["tmp"]:
+                    n_tmp += 1
+                self.media_tree.insert(
+                    "", "end", iid=it["path"],
+                    values=(it["name"], self._fmt_size(it["size"]),
+                            it["time"], status))
+            if not items:
+                self.media_stat_var.set("该目录没有文件")
+            elif n_tmp:
+                self.media_stat_var.set("共%d个（%d个封装中）" % (len(items), n_tmp))
+            else:
+                self.media_stat_var.set("共%d个" % len(items))
+        except tk.TclError:
+            pass
+
+    def _media_fail(self, msg):
+        try:
+            self.media_stat_var.set("读取失败：%s" % msg[-60:])
+        except tk.TclError:
+            pass
+
+    def _media_done(self):
+        self.media_loading = False
+        try:
+            self.btn_media_refresh.configure(state="normal")
+        except tk.TclError:
+            pass
+
+    def select_all_media(self):
+        try:
+            children = self.media_tree.get_children()
+            if children and len(self.media_tree.selection()) == len(children):
+                self.media_tree.selection_remove(children)
+            else:
+                self.media_tree.selection_set(children)
+        except tk.TclError:
+            pass
+
+    def _ask_local_dir(self):
+        return filedialog.askdirectory(title="选择照片/视频保存到的本地文件夹",
+                                       parent=self)
+
+    def pull_selected_media(self):
+        paths = list(self.media_tree.selection())
+        if not paths:
+            messagebox.showinfo("提示", "请先在列表中选择要拉取的文件（可按住 Ctrl 多选）。",
+                                parent=self)
+            return
+        self._pull_paths(paths)
+
+    def pull_all_media(self):
+        all_paths = list(self.media_tree.get_children())
+        if not all_paths:
+            messagebox.showinfo("提示", "当前目录没有可拉取的文件。", parent=self)
+            return
+        tmp_paths = [p for p in all_paths if p.lower().endswith(".tmp")]
+        if tmp_paths:
+            if not messagebox.askyesno(
+                    "存在未完成录像",
+                    "有 %d 个文件仍是 .tmp（录像可能未正常结束/封装），拉取后通常无法播放。\n"
+                    "是否跳过这些 .tmp，只拉取已完成的照片/视频？\n\n"
+                    "“是”=跳过 .tmp；“否”=连 .tmp 一起拉取。" % len(tmp_paths),
+                    parent=self):
+                paths = all_paths
+            else:
+                paths = [p for p in all_paths if not p.lower().endswith(".tmp")]
+        else:
+            paths = all_paths
+        if not paths:
+            messagebox.showinfo("提示", "没有可拉取的已完成文件。", parent=self)
+            return
+        self._pull_paths(paths)
+
+    def _pull_paths(self, paths):
+        local = self._ask_local_dir()
+        if not local:
+            return
+        self.log("开始拉取 %d 个文件到 %s …" % (len(paths), local))
+        self._set_media_buttons(False)
+        threading.Thread(target=self._pull_worker, args=(paths, local),
+                         daemon=True).start()
+
+    def _set_media_buttons(self, enabled):
+        state = "normal" if enabled else "disabled"
+        for b in (self.btn_media_refresh, self.btn_select_all,
+                  self.btn_pull_sel, self.btn_pull_all):
+            try:
+                b.configure(state=state)
+            except tk.TclError:
+                pass
+
+    def _pull_worker(self, paths, local):
+        ok = 0
+        for remote in paths:
+            name = remote.rsplit("/", 1)[-1]
+            rc, out, err = run_cmd(
+                [self.adb, "-s", self.serial, "pull", remote, local], timeout=300)
+            text = ((out or "") + (err or "")).strip()
+            good = rc == 0 and ("1 file pulled" in text.lower() or rc == 0)
+            if good:
+                ok += 1
+            self.after(0, lambda n=name, t=text, g=good:
+                       self.log("%s：%s" % (n, "已拉取" if g else ("失败 " + t[-120:])),
+                                "ok" if g else "err"))
+        self.after(0, lambda: self.log("拉取完成：成功 %d/%d，保存目录：%s"
+                                       % (ok, len(paths), local),
+                                       "ok" if ok == len(paths) else "warn"))
+        self.after(0, lambda: self._set_media_buttons(True))
+
+    def open_in_file_manager(self):
+        remote_dir = self.media_dir_var.get().strip() or "/sdcard/DCIM/Camera"
+        try:
+            self.app.open_file_manager(remote_dir)
+        except Exception as e:
+            self.log("打开文件管理器失败：%s" % e, "err")
+
+    # ---------- 基础 ----------
+    def log(self, text, tag=None):
+        def _do():
+            try:
+                if not self.winfo_exists():
+                    return
+                self.logbox.configure(state="normal")
+                self.logbox.insert("end", text + "\n", tag)
+                self.logbox.see("end")
+                self.logbox.configure(state="disabled")
+            except tk.TclError:
+                pass
+        try:
+            self.after(0, _do)
+        except tk.TclError:
+            pass
+
+    def _set_state(self, text):
+        try:
+            if self.winfo_exists():
+                self.state_var.set(text)
+        except tk.TclError:
+            pass
+
+    def _set_result(self, text, kind="info"):
+        colors = {"ok": "#15803d", "err": "#dc2626", "warn": "#b45309",
+                  "busy": "#1d4ed8", "info": "#475569"}
+
+        def _do():
+            try:
+                if self.winfo_exists():
+                    self.result_var.set(text)
+                    self.result_label.configure(fg=colors.get(kind, "#475569"))
+            except tk.TclError:
+                pass
+        try:
+            self.after(0, _do)
+        except tk.TclError:
+            pass
+
+    def _shell(self, cmd, timeout=20):
+        return run_cmd([self.adb, "-s", self.serial, "shell", cmd], timeout=timeout)
+
+    def _tap(self, x, y):
+        return self._shell("input tap %d %d" % (int(x), int(y)), timeout=10)
+
+    def _run(self, fn, busy_text="正在执行…"):
+        if self.busy:
+            return
+        self.busy = True
+        for b in self.buttons:
+            b.configure(state="disabled")
+        self._set_result(busy_text, "busy")
+
+        def work():
+            res = None
+            try:
+                res = fn()
+            except Exception as e:
+                res = (False, "操作异常：%s" % e)
+            finally:
+                try:
+                    self.after(0, lambda: self._finish(res))
+                except tk.TclError:
+                    pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish(self, res=None):
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self.busy = False
+        for b in self.buttons:
+            try:
+                b.configure(state="normal")
+            except tk.TclError:
+                pass
+        if isinstance(res, tuple) and len(res) >= 2:
+            ok, msg = res[0], res[1]
+            if ok is True:
+                self._set_result("✓ " + msg, "ok")
+            elif ok is False:
+                self._set_result("✗ " + msg, "err")
+            else:
+                self._set_result(msg, "warn")
+        # 延迟刷新实时状态，避免与动作末尾的 dump 并发写同一 XML
+        self.after(500, self.refresh_state)
+
+    def _dump_nodes(self):
+        """dump 当前界面，返回可解析节点列表；失败重试。"""
+        for _ in range(2):
+            rc, out, err = self._shell(
+                "uiautomator dump /sdcard/.cam_ui.xml >/dev/null 2>&1; "
+                "cat /sdcard/.cam_ui.xml", timeout=15)
+            xml = out or ""
+            if "<hierarchy" in xml:
+                try:
+                    root = ET.fromstring(xml)
+                except Exception:
+                    time.sleep(0.4)
+                    continue
+                nodes = []
+                for n in root.iter("node"):
+                    b = n.get("bounds", "")
+                    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", b)
+                    center = None
+                    if m:
+                        x1, y1, x2, y2 = map(int, m.groups())
+                        center = ((x1 + x2) // 2, (y1 + y2) // 2)
+                    rid = n.get("resource-id", "")
+                    nodes.append({
+                        "rid": rid.split("/")[-1],
+                        "desc": n.get("content-desc", ""),
+                        "text": n.get("text", ""),
+                        "clickable": n.get("clickable", "false") == "true",
+                        "center": center,
+                    })
+                return nodes
+            time.sleep(0.4)
+        return []
+
+    def _wait_nodes(self, predicate, timeout=5.0, interval=0.35):
+        """轮询 dump 直到 predicate(nodes) 为真或超时，返回最后一次节点。"""
+        deadline = time.time() + timeout
+        nodes = []
+        while time.time() < deadline:
+            nodes = self._dump_nodes()
+            if nodes and predicate(nodes):
+                return nodes
+            time.sleep(interval)
+        return nodes
+
+    def _find(self, nodes, rid=None, desc=None, text=None, clickable_only=True):
+        for n in nodes:
+            if clickable_only and not n["clickable"]:
+                continue
+            if rid is not None and n["rid"] != rid:
+                continue
+            if desc is not None and desc not in n["desc"]:
+                continue
+            if text is not None and text not in n["text"]:
+                continue
+            if n["center"]:
+                return n
+        return None
+
+    def _is_recording(self, nodes):
+        for n in nodes:
+            if n["rid"] == "recording_time" and re.search(r"\d+:\d+", n["text"] or ""):
+                return True
+        return False
+
+    def _current_facing(self, nodes):
+        t = self._find(nodes, rid="camera_toggle_button", clickable_only=False)
+        if t:
+            if "前" in t["desc"]:
+                return 1
+            if "后" in t["desc"]:
+                return 0
+        return self.facing
+
+    def refresh_state(self):
+        if self.busy:
+            return
+        def work():
+            nodes = self._dump_nodes()
+            if not nodes:
+                self.after(0, lambda: self._set_state("无法读取相机界面（相机未打开或正在切换）。"))
+                return
+            self.recording = self._is_recording(nodes)
+            self.facing = self._current_facing(nodes)
+            mode_txt = {"photo": "拍照模式", "video": "录像模式"}.get(self.mode, "未知模式")
+            face_txt = "前置" if self.facing == 1 else ("后置" if self.facing == 0 else "未知")
+            rec_txt = "● 正在录像" if self.recording else "未在录像"
+            self.after(0, lambda: self._set_state(
+                "%s · %s · %s" % (mode_txt, face_txt, rec_txt)))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------- 动作 ----------
+    def _launch(self, action):
+        # 已运行实例会忽略 action/extra，必须先 force-stop 再启动
+        self._shell("am force-stop %s" % self.CAM_PKG, timeout=10)
+        time.sleep(0.8)
+        self._shell("am start -a %s" % action, timeout=10)
+
+    def open_photo(self):
+        self.log("正在打开拍照界面…")
+        self._launch("android.media.action.STILL_IMAGE_CAMERA")
+        self.mode = "photo"
+        nodes = self._wait_nodes(
+            lambda ns: self._find(ns, rid="shutter_button") is not None, timeout=7)
+        if self._find(nodes, rid="shutter_button"):
+            self.log("拍照界面已打开。", "ok")
+            return True, "拍照界面已打开，可以拍照。"
+        self.log("未能确认拍照界面，可能启动较慢。", "warn")
+        return None, "已发送打开指令，但未检测到快门，请查看投屏画面。"
+
+    def open_video(self):
+        self.log("正在打开录像界面…")
+        self._launch("android.media.action.VIDEO_CAMERA")
+        self.mode = "video"
+        nodes = self._wait_nodes(
+            lambda ns: self._find(ns, rid="shutter_button") is not None, timeout=7)
+        if self._find(nodes, rid="shutter_button"):
+            self.log("录像界面已打开。", "ok")
+            return True, "录像界面已打开，点“开始录像”。"
+        self.log("未能确认录像界面，可能启动较慢。", "warn")
+        return None, "已发送打开指令，但未检测到录制按钮，请查看投屏画面。"
+
+    def take_photo(self):
+        nodes = self._dump_nodes()
+        btn = self._find(nodes, rid="shutter_button")
+        if btn:
+            rc, out, err = self._tap(*btn["center"])
+            if rc == 0:
+                self.log("已点击快门拍照。", "ok")
+                return True, "已按下快门，照片已拍摄（可点“拉取照片/视频”）。"
+            return False, "点击快门失败：%s" % ((err or out).strip()[-80:])
+        rc, out, err = self._shell("input keyevent 27", timeout=10)
+        if rc == 0:
+            self.log("未定位到快门按钮，已发送快门按键。", "warn")
+            return None, "未找到快门按钮，已发送系统拍照键，请确认是否拍下。"
+        return False, "未找到快门且按键发送失败：%s" % ((err or out).strip()[-80:])
+
+    def start_record(self):
+        if self.mode != "video":
+            self.log("先切换到录像模式…")
+            self._launch("android.media.action.VIDEO_CAMERA")
+            self.mode = "video"
+            self._wait_nodes(
+                lambda ns: self._find(ns, rid="shutter_button") is not None, timeout=7)
+        nodes = self._dump_nodes()
+        if self._is_recording(nodes):
+            self.log("已经在录像中，无需重复开始。", "warn")
+            return None, "已经在录像中，无需重复开始。"
+        btn = self._find(nodes, rid="shutter_button")
+        if not btn:
+            self.log("未找到录制按钮，请确认已进入录像界面。", "err")
+            return False, "未找到录制按钮，请确认已进入录像界面。"
+        rc, out, err = self._tap(*btn["center"])
+        if rc != 0:
+            return False, "点击录制按钮失败：%s" % ((err or out).strip()[-80:])
+        nodes = self._wait_nodes(self._is_recording, timeout=3.5)
+        if self._is_recording(nodes):
+            self.recording = True
+            self.log("● 录像已开始，点“停止录像”结束（视频存于 DCIM/Camera）。", "ok")
+            return True, "录像已开始，点“停止录像”结束。"
+        self.log("点击后未检测到计时，可能未开始，请在投屏画面确认。", "warn")
+        return None, "已点击录制，但未检测到计时，请在投屏画面确认。"
+
+    def stop_record(self):
+        nodes = self._dump_nodes()
+        if not self._is_recording(nodes):
+            self.log("当前未在录像。", "warn")
+            return None, "当前未在录像。"
+        # 记录停止前正在写入的 .tmp，用于判断封装是否完成
+        before_tmp = {n for n in self._list_media_names("/sdcard/DCIM/Camera")
+                      if n.lower().endswith(".tmp")}
+        btn = self._find(nodes, rid="shutter_button")
+        if btn:
+            rc, out, err = self._tap(*btn["center"])
+            if rc != 0:
+                return False, "点击停止按钮失败：%s" % ((err or out).strip()[-80:])
+        else:
+            self._shell("input keyevent 27", timeout=10)
+        nodes = self._wait_nodes(lambda ns: not self._is_recording(ns), timeout=3.0)
+        self.recording = False
+        if self._is_recording(nodes):
+            self.log("已发送停止指令，但界面仍显示计时，请确认。", "warn")
+            return None, "已发送停止指令，但界面仍显示计时，请确认。"
+        # 等待相机把 .tmp 封装成可播放的 mp4（最多约 18 秒）
+        self.log("正在等待视频封装完成…")
+        finalized = True
+        if before_tmp:
+            finalized = False
+            for _ in range(12):
+                time.sleep(1.5)
+                now = self._list_media_names("/sdcard/DCIM/Camera")
+                if not (before_tmp & now):
+                    finalized = True
+                    break
+        self.after(0, self.refresh_media)
+        if finalized:
+            self.log("■ 录像已停止并封装完成，可在下方列表勾选拉取。", "ok")
+            return True, "录像已停止并保存到 DCIM/Camera，可在下方列表拉取。"
+        self.log("视频仍在封装（.tmp），请稍等几秒后点“刷新列表”。", "warn")
+        return None, "已停止录制，但视频仍在封装（.tmp），稍等几秒点“刷新列表”。"
+
+    def _find_toggle_with_menu(self):
+        """展开选项菜单并等待 camera_toggle 出现，返回 (按钮节点, 界面节点)。"""
+        nodes = []
+        for _ in range(2):
+            nodes = self._dump_nodes()
+            btn = self._find(nodes, rid="camera_toggle_button")
+            if btn:
+                return btn, nodes
+            opt = (self._find(nodes, rid="mode_options_toggle")
+                   or self._find(nodes, desc="选项"))
+            if opt:
+                self._tap(*opt["center"])
+            # 等待菜单动画与控件出现
+            for _ in range(5):
+                time.sleep(0.3)
+                nodes = self._dump_nodes()
+                btn = self._find(nodes, rid="camera_toggle_button")
+                if btn:
+                    return btn, nodes
+        return None, nodes
+
+    def switch_camera(self):
+        # 每次都重新展开菜单、取最新坐标，保证可以连续反复切换
+        btn, nodes = self._find_toggle_with_menu()
+        if btn:
+            before = self._current_facing(nodes)
+            if before is not None:
+                self.facing = before
+            rc, out, err = self._tap(*btn["center"])
+            if rc != 0:
+                return False, "点击切换按钮失败：%s" % ((err or out).strip()[-80:])
+            target = 1 - (self.facing if self.facing is not None else 0)
+            final = self._wait_nodes(
+                lambda ns: self._current_facing(ns) == target, timeout=3.0)
+            nowf = self._current_facing(final)
+            self.facing = nowf if nowf is not None else target
+            self.log("已切换到%s摄像头；再点一次可切回另一个。"
+                     % ("前置" if self.facing == 1 else "后置"), "ok")
+            return True, "已切换到%s摄像头。" % (
+                "前置" if self.facing == 1 else "后置")
+        # 兜底：force-stop + CAMERA_FACING extra 重启（仅在界面按钮找不到时）
+        new_facing = 1 - (self.facing or 0)
+        self.log("界面未找到切换按钮，尝试用参数重启相机…", "warn")
+        self._shell("am force-stop %s" % self.CAM_PKG, timeout=10)
+        time.sleep(0.6)
+        action = ("android.media.action.VIDEO_CAMERA" if self.mode == "video"
+                  else "android.media.action.STILL_IMAGE_CAMERA")
+        self._shell(
+            "am start -a %s --ei android.intent.extras.CAMERA_FACING %d"
+            % (action, new_facing), timeout=10)
+        self.facing = new_facing
+        nodes = self._wait_nodes(
+            lambda ns: self._find(ns, rid="shutter_button") is not None, timeout=6)
+        if self._find(nodes, rid="shutter_button"):
+            self.log("已按参数重启相机（%s）。"
+                     % ("前置" if new_facing == 1 else "后置"), "ok")
+            return True, "界面按钮未找到，已重启相机并切换到%s。" % (
+                "前置" if new_facing == 1 else "后置")
+        return None, "已尝试重启切换到%s，但未确认界面，请查看投屏。" % (
+            "前置" if new_facing == 1 else "后置")
+
+    def close_camera(self):
+        self._shell("am force-stop %s" % self.CAM_PKG, timeout=10)
+        self.mode = None
+        self.recording = False
+        self.log("相机已关闭。", "dim")
+        return True, "相机已关闭。"
+
+
+# ----------------------------------------------------------------------------
+# 无线配对码窗口（Android 11+：adb pair 配对端口 + 6 位码，成功后 connect）
+# ----------------------------------------------------------------------------
+class PairWindow(tk.Toplevel):
+    def __init__(self, master, adb_path, default_ip=""):
+        super().__init__(master)
+        self.app = master
+        self.adb = adb_path
+        self.title("无线配对码调试（Android 11+）")
+        self.configure(bg="#dde5ee")
+        self.geometry("580x480")
+        self.minsize(540, 440)
+        self.busy = False
+
+        box = ttk.Frame(self, padding=12)
+        box.pack(fill="both", expand=True)
+
+        tip = ("在主板上进入「设置 → 系统 → 开发者选项 → 无线调试」，"
+               "点「使用配对码配对设备」，把弹窗里的 IP、配对端口和 6 位配对码填入下方。"
+               "注意：配对端口与无线调试主界面的连接端口通常不是同一个。")
+        ttk.Label(box, text=tip, wraplength=540, justify="left",
+                  foreground="#475569").pack(anchor="w")
+
+        form = ttk.Frame(box)
+        form.pack(fill="x", pady=(12, 0))
+        ttk.Label(form, text="配对 IP").grid(row=0, column=0, sticky="w", pady=4)
+        self.ip_var = tk.StringVar(value=default_ip)
+        ttk.Entry(form, textvariable=self.ip_var, width=16).grid(
+            row=0, column=1, sticky="w", padx=6)
+        ttk.Label(form, text="配对端口").grid(row=0, column=2, sticky="w")
+        self.pair_port_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.pair_port_var, width=9).grid(
+            row=0, column=3, sticky="w", padx=6)
+
+        ttk.Label(form, text="配对码").grid(row=1, column=0, sticky="w", pady=4)
+        self.code_var = tk.StringVar()
+        code_ent = ttk.Entry(form, textvariable=self.code_var, width=16,
+                             font=("Consolas", 12))
+        code_ent.grid(row=1, column=1, sticky="w", padx=6)
+        ttk.Label(form, text="6 位数字，有时效；配对成功后请尽快连接",
+                  foreground="#8a97a8").grid(row=1, column=2, columnspan=2, sticky="w")
+
+        ttk.Label(form, text="连接端口").grid(row=2, column=0, sticky="w", pady=4)
+        self.conn_port_var = tk.StringVar(value="5555")
+        ttk.Entry(form, textvariable=self.conn_port_var, width=9).grid(
+            row=2, column=1, sticky="w", padx=6)
+        ttk.Label(form, text="无线调试主界面显示的端口；配对成功后自动连接（部分主板为 5555）",
+                 foreground="#8a97a8", wraplength=470, justify="left").grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(0, 2))
+
+        btns = ttk.Frame(box)
+        btns.pack(fill="x", pady=(12, 0))
+        self.btn_pair = ttk.Button(btns, text="配对并连接",
+                                   command=lambda: self._start(True))
+        self.btn_pair.pack(side="left")
+        ttk.Button(btns, text="仅配对",
+                   command=lambda: self._start(False)).pack(side="left", padx=6)
+        ttk.Button(btns, text="关闭", command=self.destroy).pack(side="right")
+
+        logf = ttk.LabelFrame(box, text="执行结果", padding=6)
+        logf.pack(fill="both", expand=True, pady=(10, 0))
+        self.logbox = tk.Text(logf, height=9, bg="#eef2f7", fg="#334155",
+                              font=("Consolas", 9), relief="flat", padx=6, pady=4)
+        self.logbox.pack(fill="both", expand=True)
+        self.logbox.tag_config("ok", foreground="#15803d")
+        self.logbox.tag_config("err", foreground="#dc2626")
+        self.logbox.tag_config("warn", foreground="#b45309")
+        self.logbox.configure(state="disabled")
+
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        code_ent.focus_set()
+
+    def log(self, text, tag=None):
+        def _do():
+            try:
+                if not self.winfo_exists():
+                    return
+                self.logbox.configure(state="normal")
+                self.logbox.insert("end", text + "\n", tag)
+                self.logbox.see("end")
+                self.logbox.configure(state="disabled")
+            except tk.TclError:
+                pass
+        try:
+            self.after(0, _do)
+        except tk.TclError:
+            pass
+
+    def _set_busy(self, busy):
+        self.busy = busy
+        try:
+            self.btn_pair.configure(state="disabled" if busy else "normal")
+        except tk.TclError:
+            pass
+
+    def _start(self, and_connect):
+        if self.busy:
+            return
+        ip = self.ip_var.get().strip()
+        pp = self.pair_port_var.get().strip()
+        code = self.code_var.get().strip()
+        cp = self.conn_port_var.get().strip() or "5555"
+        if not ip:
+            messagebox.showwarning("提示", "请输入配对 IP，例如 192.168.9.28", parent=self)
+            return
+        if not pp.isdigit():
+            messagebox.showwarning("提示", "请输入配对弹窗里的配对端口（纯数字）。", parent=self)
+            return
+        if not (code.isdigit() and len(code) == 6):
+            messagebox.showwarning("提示", "请输入 6 位数字配对码。", parent=self)
+            return
+        if not cp.isdigit():
+            messagebox.showwarning("提示", "连接端口应为数字。", parent=self)
+            return
+        self._set_busy(True)
+        self.log("开始配对 %s:%s …" % (ip, pp))
+        threading.Thread(target=self._worker,
+                         args=(ip, pp, code, cp, and_connect), daemon=True).start()
+
+    def _worker(self, ip, pp, code, cp, and_connect):
+        try:
+            rc, out, err = run_cmd(
+                [self.adb, "pair", "%s:%s" % (ip, pp), code], timeout=30)
+            msg = ((out or "") + (err or "")).strip()
+            self.log(msg or ("adb pair 返回码 %s" % rc),
+                     "ok" if rc == 0 else "err")
+            low = msg.lower()
+            ok = rc == 0 and ("successfully paired" in low or "paired" in low)
+            if not ok:
+                self.log("配对失败：请确认配对码未过期、配对端口正确、"
+                         "电脑与主板在同一网段，且无线调试已开启。", "err")
+                return
+            self.log("配对成功。", "ok")
+            if and_connect:
+                addr = "%s:%s" % (ip, cp)
+                self.log("正在连接 %s …" % addr)
+                rc2, out2, err2 = run_cmd(
+                    [self.adb, "connect", addr], timeout=15)
+                m2 = (out2 or err2 or "").strip()
+                self.log(m2 or ("adb connect 返回码 %s" % rc2),
+                         "ok" if rc2 == 0 and "connected" in m2.lower() else "warn")
+                try:
+                    self.app.refresh_devices()
+                except Exception:
+                    pass
+        except Exception as e:
+            self.log("异常：%s" % e, "err")
+        finally:
+            try:
+                self.after(0, lambda: self._set_busy(False))
+            except tk.TclError:
+                pass
+
+
+# ----------------------------------------------------------------------------
+# 应用中文名：常见系统包内置对照；其余用 aapt 解析 APK 真实名称并缓存
+# ----------------------------------------------------------------------------
+PKG_CN_NAMES = {
+    "android": "Android 系统框架",
+    "com.android.systemui": "系统界面",
+    "com.android.settings": "设置",
+    "com.android.camera2": "相机",
+    "com.android.camera": "相机",
+    "com.android.calculator2": "计算器",
+    "com.android.dialer": "电话",
+    "com.android.phone": "电话服务",
+    "com.android.mms": "短信",
+    "com.android.messaging": "信息",
+    "com.android.contacts": "联系人",
+    "com.android.deskclock": "时钟",
+    "com.android.calendar": "日历",
+    "com.android.gallery3d": "图库",
+    "com.android.music": "音乐",
+    "com.android.mediaplayer": "音乐播放器",
+    "com.android.videos": "视频",
+    "com.android.video": "视频",
+    "com.android.soundrecorder": "录音机",
+    "com.android.fmradio": "收音机",
+    "com.android.browser": "浏览器",
+    "com.android.chrome": "Chrome 浏览器",
+    "com.android.vending": "应用商店",
+    "com.android.bluetooth": "蓝牙",
+    "com.android.launcher3": "桌面启动器",
+    "com.android.launcher": "桌面",
+    "com.android.packageinstaller": "应用安装器",
+    "com.android.permissioncontroller": "权限管理",
+    "com.android.providers.settings": "设置存储",
+    "com.android.providers.media": "媒体存储",
+    "com.android.providers.downloads": "下载管理",
+    "com.android.providers.downloads.ui": "下载",
+    "com.android.providers.contacts": "联系人存储",
+    "com.android.providers.telephony": "电话存储",
+    "com.android.providers.calendar": "日历存储",
+    "com.android.providers.userdictionary": "用户词典",
+    "com.android.providers.blockednumber": "黑名单存储",
+    "com.android.providers.appwidget": "小部件存储",
+    "com.android.providers.search": "搜索",
+    "com.android.providers.tv": "电视节目存储",
+    "com.android.providers.partnerbookmarks": "书签",
+    "com.android.externalstorage": "外部存储",
+    "com.android.documentsui": "文件管理器",
+    "com.android.fileexplorer": "文件管理器",
+    "com.android.htmlviewer": "网页查看器",
+    "com.android.bookmarkprovider": "书签提供器",
+    "com.android.inputmethod.latin": "输入法",
+    "com.android.webview": "WebView 内核",
+    "com.google.android.webview": "WebView 内核",
+    "com.android.shell": "Shell 调试",
+    "com.android.development": "开发者选项",
+    "com.android.adbkeyboard": "ADB 键盘",
+    "com.android.stk": "SIM 卡工具包",
+    "com.android.keychain": "密钥存储",
+    "com.android.certinstaller": "证书安装器",
+    "com.android.backupconfirm": "备份确认",
+    "com.android.statementservice": "应用链接验证",
+    "com.android.location.fused": "融合定位",
+    "com.android.networkstack": "网络栈",
+    "com.android.wifi": "WiFi 服务",
+    "com.android.cellbroadcastreceiver": "小区广播",
+    "com.android.emergency": "紧急信息",
+    "com.android.server.telecom": "通话服务",
+    "com.android.incallui": "通话界面",
+    "com.android.printspooler": "打印服务",
+    "com.android.captiveportallogin": "网络认证登录",
+    "com.android.sharedstoragebackup": "共享存储备份",
+    "com.android.traceur": "系统追踪",
+    "com.android.managedprovisioning": "工作资料配置",
+    "com.android.onetimeinitializer": "首次初始化",
+    "com.android.proxyhandler": "代理处理",
+    "com.android.cts.priv.ctsshim": "CTS 兼容层",
+    "com.android.cts.ctsshim": "CTS 兼容层",
+    "com.android.ext.services": "扩展服务",
+    "com.android.ext.shared": "扩展共享库",
+    "com.android.internal.display.cutout.emulation.corner": "刘海屏模拟(角)",
+    "com.android.internal.display.cutout.emulation.double": "刘海屏模拟(双)",
+    "com.android.internal.display.cutout.emulation.tall": "刘海屏模拟(高)",
+    "com.android.internal.display.cutout.emulation.wide": "刘海屏模拟(宽)",
+    "com.rockchip.update.service": "系统更新服务",
+    "com.rockchip.rkupdateservice": "RK 升级服务",
+    "com.rockchip.rockvideoplayer": "RK 视频播放器",
+    "com.rockchip.ethconfig": "以太网配置",
+    "com.rockchip.wifidisplay": "无线投屏",
+    "com.rockchip.bt": "蓝牙服务",
+    "com.rockchip.btremote": "蓝牙遥控",
+    "com.rockchip.mediacenter": "媒体中心",
+    "com.rockchip.gallery": "图库",
+    "com.rockchip.camera": "相机",
+    "com.rockchip.ota": "OTA 升级",
+    "com.rockchip.factorytest": "工厂测试",
+    "com.rockchip.led": "LED 控制",
+    "com.rockchip.screen": "屏幕设置",
+    "com.rockchip.hdmi": "HDMI 设置",
+    "com.rockchip.ethernet": "以太网",
+    "com.rockchip.tv": "电视应用",
+    "com.rockchip.drm": "DRM 服务",
+    "com.rockchip.rkdisplay": "显示服务",
+    "com.rockchip.rockchip": "RK 系统服务",
+    "acr.browser.barebones": "浏览器(精简版)",
+}
+
+_AAPT_CACHE = None
+
+
+def find_aapt():
+    """查找本机 aapt/aapt2（优先 aapt.exe），找不到返回 None。"""
+    global _AAPT_CACHE
+    if _AAPT_CACHE is not None:
+        return _AAPT_CACHE or None
+    cands = []
+    roots = []
+    env_sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    if env_sdk:
+        roots.append(env_sdk)
+    roots.append(r"D:\Android\sdk")
+    for root in roots:
+        bt = os.path.join(root, "build-tools")
+        if os.path.isdir(bt):
+            for ver in os.listdir(bt):
+                for exe in ("aapt.exe", "aapt2.exe"):
+                    p = os.path.join(bt, ver, exe)
+                    if os.path.isfile(p):
+                        cands.append(p)
+    for exe in ("aapt.exe", "aapt2.exe"):
+        p = shutil.which(exe)
+        if p:
+            cands.append(p)
+    aapt_exe = [p for p in cands if p.lower().endswith("aapt.exe")]
+    chosen = sorted(aapt_exe or cands)[-1] if cands else ""
+    _AAPT_CACHE = chosen
+    return chosen or None
+
+
+def base_apk_path(paths):
+    """从 split APK 列表里选 base.apk（含应用名称资源）。"""
+    for p in paths or []:
+        if p.lower().endswith("base.apk"):
+            return p
+    return (paths[0] if paths else "")
+
+
+def parse_apk_label(adb, serial, apk_path, aapt, timeout=180):
+    """pull 单个 APK 到临时目录，用 aapt 解析中文应用名；失败返回 None。"""
+    if not apk_path or not aapt:
+        return None
+    tmpdir = tempfile.mkdtemp(prefix="aapt_")
+    local = os.path.join(tmpdir, "base.apk")
+    try:
+        rc, _, _ = run_cmd([adb, "-s", serial, "pull", apk_path, local],
+                           timeout=timeout)
+        if rc != 0 or not (os.path.exists(local) and os.path.getsize(local) > 0):
+            return None
+        try:
+            p = subprocess.run([aapt, "dump", "badging", local],
+                               capture_output=True, timeout=60)
+        except Exception:
+            return None
+        text = p.stdout.decode("utf-8", "replace")
+        if "application-label" not in text:
+            text = p.stdout.decode("gbk", "replace")
+        labels = re.findall(
+            r"application-label(?:-([A-Za-z0-9-]+))?:'([^']*)'", text)
+        zh = [v for loc, v in labels if loc and loc.lower().startswith("zh")]
+        default = [v for loc, v in labels if not loc]
+        name = (zh[0] if zh else (default[0] if default else "")).strip()
+        return name or None
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------
+# 应用管理窗口（列出第三方/系统应用，卸载、预装停用/恢复、APK 路径与删除）
+# ----------------------------------------------------------------------------
+class AppManagerWindow(tk.Toplevel):
+    def __init__(self, master, adb_path, serial):
+        super().__init__(master)
+        self.app = master
+        self.adb = adb_path
+        self.serial = serial
+        self.title("应用管理 - %s" % serial)
+        self.geometry("1000x640")
+        self.minsize(860, 520)
+        self.configure(bg="#dde5ee")
+        self.busy = False
+        self.pkgs = []          # [{"pkg","paths":[...],"sys":bool}]
+        self.pkg_map = {}
+        self.labels = dict(self.app.cfg.get("app_labels", {}))
+        self.aapt = find_aapt()
+        self._resolve_busy = False
+        self._label_dirty = 0
+
+        top = ttk.Frame(self, padding=(10, 8, 10, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="筛选").pack(side="left")
+        self.filter_var = tk.StringVar(value="全部")
+        ttk.Combobox(top, textvariable=self.filter_var, width=10, state="readonly",
+                     values=["全部", "第三方", "系统预装"]).pack(side="left", padx=(4, 10))
+        ttk.Label(top, text="搜索名称/包名").pack(side="left")
+        self.search_var = tk.StringVar()
+        ent = ttk.Entry(top, textvariable=self.search_var, width=26)
+        ent.pack(side="left", padx=(4, 10))
+        self.search_var.trace_add("write", lambda *_: self._render())
+        ttk.Button(top, text="刷新列表", command=self.refresh).pack(side="left")
+        self.stat_var = tk.StringVar(value="尚未加载")
+        ttk.Label(top, textvariable=self.stat_var, foreground="#64748b").pack(side="right")
+
+        mid = ttk.Frame(self, padding=(10, 0, 10, 4))
+        mid.pack(fill="both", expand=True)
+        cols = ("name", "kind", "pkg", "path")
+        self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
+        self.tree.heading("name", text="应用名称（中文）")
+        self.tree.heading("kind", text="类型")
+        self.tree.heading("pkg", text="包名")
+        self.tree.heading("path", text="APK 安装路径（多个 split 用 ; 分隔）")
+        self.tree.column("name", width=180, anchor="w")
+        self.tree.column("kind", width=64, anchor="center", stretch=False)
+        self.tree.column("pkg", width=250, anchor="w")
+        self.tree.column("path", width=520, anchor="w")
+        self.tree.tag_configure("unknown", foreground="#94a3b8")
+        vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        hsb = ttk.Scrollbar(mid, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        mid.rowconfigure(0, weight=1)
+        mid.columnconfigure(0, weight=1)
+
+        op1 = ttk.Frame(self, padding=(10, 2, 10, 2))
+        op1.pack(fill="x")
+        self.btn_uninstall = ttk.Button(op1, text="卸载选中（普通）",
+                                        command=self.uninstall_selected)
+        self.btn_uninstall.pack(side="left")
+        self.btn_disable = ttk.Button(op1, text="强制停用/卸载预装（--user 0）",
+                                      command=self.disable_system)
+        self.btn_disable.pack(side="left", padx=6)
+        self.btn_restore = ttk.Button(op1, text="恢复预装（install-existing）",
+                                       command=self.restore_system)
+        self.btn_restore.pack(side="left")
+
+        op2 = ttk.Frame(self, padding=(10, 0, 10, 4))
+        op2.pack(fill="x")
+        self.btn_copy = ttk.Button(op2, text="复制 APK 路径", command=self.copy_paths)
+        self.btn_copy.pack(side="left")
+        self.btn_pull = ttk.Button(op2, text="拉取 APK 到电脑", command=self.pull_apks)
+        self.btn_pull.pack(side="left", padx=6)
+        self.btn_delete = ttk.Button(op2, text="删除 APK 文件（root，危险）",
+                                     command=self.delete_apk_files)
+        self.btn_delete.pack(side="left")
+        self.btn_resolve = ttk.Button(op2, text="解析选中中文名",
+                                      command=self.resolve_selected)
+        self.btn_resolve.pack(side="left", padx=6)
+
+        op3 = ttk.Frame(self, padding=(10, 0, 10, 4))
+        op3.pack(fill="x")
+        self.btn_resolve_all = ttk.Button(
+            op3, text="批量解析当前列表（最多40个，较慢）",
+            command=self.resolve_visible)
+        self.btn_resolve_all.pack(side="left")
+        ttk.Label(op3, text="名称来自 APK 真实信息，解析后自动缓存；系统组件可先看内置对照。",
+                  foreground="#64748b").pack(side="left", padx=8)
+
+        logf = ttk.LabelFrame(self, text="执行结果", padding=6)
+        logf.pack(fill="x", padx=10, pady=(2, 10))
+        self.logbox = tk.Text(logf, height=7, bg="#eef2f7", fg="#334155",
+                              font=("Consolas", 9), relief="flat", padx=6, pady=4)
+        self.logbox.pack(fill="x")
+        self.logbox.tag_config("ok", foreground="#15803d")
+        self.logbox.tag_config("err", foreground="#dc2626")
+        self.logbox.tag_config("warn", foreground="#b45309")
+        self.logbox.configure(state="disabled")
+
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.after(200, self.refresh)
+
+    # ---------- 日志 / 状态 ----------
+    def log(self, text, tag=None):
+        def _do():
+            try:
+                if not self.winfo_exists():
+                    return
+                self.logbox.configure(state="normal")
+                self.logbox.insert("end", text + "\n", tag)
+                self.logbox.see("end")
+                self.logbox.configure(state="disabled")
+            except tk.TclError:
+                pass
+        try:
+            self.after(0, _do)
+        except tk.TclError:
+            pass
+
+    def _set_busy(self, busy):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for b in (self.btn_uninstall, self.btn_disable, self.btn_restore,
+                  self.btn_copy, self.btn_pull, self.btn_delete):
+            try:
+                b.configure(state=state)
+            except tk.TclError:
+                pass
+
+    # ---------- 加载列表 ----------
+    def refresh(self):
+        if self.busy:
+            return
+        self._set_busy(True)
+        self.stat_var.set("正在读取…")
+        threading.Thread(target=self._load_worker, daemon=True).start()
+
+    def _load_worker(self):
+        try:
+            rc, out, err = run_cmd(
+                [self.adb, "-s", self.serial, "shell", "pm list packages -f"], timeout=40)
+            paths = {}
+            for line in (out or "").splitlines():
+                m = re.match(r"\s*package:(.*)=([^\s]+)\s*$", line)
+                if m:
+                    p, pkg = m.group(1).strip(), m.group(2).strip()
+                    paths.setdefault(pkg, []).append(p)
+            rc2, out2, _ = run_cmd(
+                [self.adb, "-s", self.serial, "shell", "pm list packages -s"], timeout=30)
+            if not paths:
+                # 网络抖动/设备断开可能返回空，绝不用空列表覆盖当前界面
+                self.after(0, lambda: self.log(
+                    "未读取到应用列表（可能网络抖动或设备断开），已保留当前列表。", "err"))
+                self.after(0, lambda: self.stat_var.set("刷新失败，已保留原列表"))
+                return
+            sysset = set()
+            for line in (out2 or "").splitlines():
+                m = re.match(r"\s*package:(\S+)\s*$", line)
+                if m:
+                    sysset.add(m.group(1))
+            pkgs = []
+            for pkg, plist in paths.items():
+                pkgs.append({"pkg": pkg, "paths": plist, "sys": pkg in sysset})
+            pkgs.sort(key=lambda x: (not x["sys"], x["pkg"]))
+            self.pkgs = pkgs
+            self.pkg_map = {p["pkg"]: p for p in pkgs}
+            self.after(0, self._render)
+        except Exception as e:
+            self.log("读取应用列表失败：%s" % e, "err")
+            self.after(0, lambda: self.stat_var.set("读取失败"))
+        finally:
+            self.after(0, lambda: self._set_busy(False))
+
+    def _label_of(self, pkg):
+        return self.labels.get(pkg) or PKG_CN_NAMES.get(pkg) or ""
+
+    def _render(self):
+        try:
+            self.tree.delete(*self.tree.get_children())
+        except tk.TclError:
+            return
+        flt = self.filter_var.get()
+        kw = self.search_var.get().strip().lower()
+        shown = 0
+        n3 = ns = named = 0
+        for p in self.pkgs:
+            if p["sys"]:
+                ns += 1
+            else:
+                n3 += 1
+            label = self._label_of(p["pkg"])
+            if label:
+                named += 1
+            if flt == "第三方" and p["sys"]:
+                continue
+            if flt == "系统预装" and not p["sys"]:
+                continue
+            if kw and kw not in p["pkg"].lower() and kw not in label.lower():
+                continue
+            self.tree.insert(
+                "", "end", iid=p["pkg"],
+                values=(label or "—",
+                        "系统" if p["sys"] else "第三方",
+                        p["pkg"], "; ".join(p["paths"])),
+                tags=() if label else ("unknown",))
+            shown += 1
+        self.stat_var.set("共%d（第三方%d/系统%d），显示%d；已识别中文名%d"
+                          % (len(self.pkgs), n3, ns, shown, named))
+        if not getattr(self, "_auto_started", False):
+            self._auto_started = True
+            self.after(400, self._auto_resolve_third)
+
+    # ---------- 中文名称解析（aapt） ----------
+    def _save_labels(self, force=False):
+        # 应用名称缓存数据量小，每解析一个即落盘，避免中途关窗丢失
+        try:
+            self.app.cfg["app_labels"] = self.labels
+            save_config(self.app.cfg)
+        except Exception:
+            pass
+
+    def _update_row_label(self, pkg):
+        try:
+            if self.tree.exists(pkg):
+                vals = list(self.tree.item(pkg, "values"))
+                if vals:
+                    label = self._label_of(pkg)
+                    vals[0] = label or "—"
+                    self.tree.item(pkg, values=vals,
+                                  tags=() if label else ("unknown",))
+        except tk.TclError:
+            pass
+
+    def _on_label(self, pkg, name):
+        if not name:
+            return
+        self.labels[pkg] = name
+        self._save_labels()
+        self._update_row_label(pkg)
+
+    def _set_resolve_buttons(self, enabled):
+        state = "normal" if enabled else "disabled"
+        for b in (self.btn_resolve, self.btn_resolve_all):
+            try:
+                b.configure(state=state)
+            except tk.TclError:
+                pass
+
+    def _resolve_worker(self, pkgs, limit=None):
+        if not self.aapt:
+            self.after(0, lambda: self.log(
+                "未找到 aapt，无法解析 APK 名称（可使用内置常见对照）。", "err"))
+            self.after(0, self._resolve_finished)
+            return
+        done = 0
+        for pkg in pkgs:
+            if limit and done >= limit:
+                break
+            info = self.pkg_map.get(pkg)
+            if not info:
+                continue
+            base = base_apk_path(info["paths"])
+            if not base:
+                continue
+            name = parse_apk_label(self.adb, self.serial, base, self.aapt)
+            if name:
+                done += 1
+                self.after(0, lambda p=pkg, n=name: self._on_label(p, n))
+                self.after(0, lambda p=pkg, n=name: self.log("%s → %s" % (p, n), "ok"))
+            else:
+                self.after(0, lambda p=pkg: self.log("解析失败：%s" % p, "warn"))
+        self.after(0, self._resolve_finished)
+
+    def _resolve_finished(self):
+        self._resolve_busy = False
+        self._save_labels(force=True)
+        self._set_resolve_buttons(True)
+        self.log("名称解析完成，结果已缓存到 config.json。", "ok")
+
+    def _auto_resolve_third(self):
+        if self._resolve_busy or not self.aapt:
+            return
+        todo = [p["pkg"] for p in self.pkgs
+                if not p["sys"] and not self._label_of(p["pkg"])]
+        if not todo:
+            return
+        todo = todo[:8]
+        self._resolve_busy = True
+        self._set_resolve_buttons(False)
+        self.log("正在自动解析 %d 个第三方应用名称…" % len(todo))
+        threading.Thread(target=self._resolve_worker, args=(todo, None),
+                         daemon=True).start()
+
+    def resolve_selected(self):
+        if self._resolve_busy:
+            return
+        pkgs = self.selected_pkgs()
+        if not pkgs:
+            messagebox.showinfo("提示", "请先选择一个或多个应用。", parent=self)
+            return
+        if not self.aapt:
+            messagebox.showerror("缺少 aapt",
+                                 "未在电脑上找到 aapt/aapt2，无法解析 APK 名称。",
+                                 parent=self)
+            return
+        self._resolve_busy = True
+        self._set_resolve_buttons(False)
+        self.log("开始解析 %d 个应用名称（需从主板拉取 APK）…" % len(pkgs))
+        threading.Thread(target=self._resolve_worker, args=(pkgs, None),
+                         daemon=True).start()
+
+    def resolve_visible(self):
+        if self._resolve_busy:
+            return
+        todo = [p for p in self.tree.get_children() if not self._label_of(p)]
+        if not todo:
+            messagebox.showinfo("提示", "当前列表中的应用都已有中文名。", parent=self)
+            return
+        n = min(len(todo), 40)
+        if not messagebox.askyesno(
+                "批量解析名称",
+                "将解析当前筛选列表中尚未命名的 %d 个应用（本次最多 %d 个）。\n"
+                "需要从主板拉取 APK，可能较慢并占用网络，结果会缓存。\n\n"
+                "是否继续？" % (len(todo), n), parent=self):
+            return
+        if not self.aapt:
+            messagebox.showerror("缺少 aapt", "未找到 aapt/aapt2。", parent=self)
+            return
+        self._resolve_busy = True
+        self._set_resolve_buttons(False)
+        self.log("批量解析开始，本次最多 %d 个…" % n)
+        threading.Thread(target=self._resolve_worker, args=(todo, n),
+                         daemon=True).start()
+
+    def selected_pkgs(self):
+        return list(self.tree.selection())
+
+    # ---------- 批量执行 ----------
+    def _run_batch(self, title, build_argv, confirm=None, danger=False):
+        pkgs = self.selected_pkgs()
+        if not pkgs:
+            messagebox.showinfo("提示", "请先在列表中选择一个或多个应用（可按住 Ctrl 多选）。",
+                                parent=self)
+            return
+        if confirm:
+            if not messagebox.askyesno("确认操作", confirm % len(pkgs), parent=self,
+                                        icon="warning" if danger else "question"):
+                return
+        self._set_busy(True)
+        self.log("==== %s（%d 个）====" % (title, len(pkgs)))
+        try:
+            threading.Thread(target=self._batch_worker,
+                             args=(title, pkgs, build_argv), daemon=True).start()
+        except Exception as e:
+            self._set_busy(False)
+            self.log("无法启动后台任务：%s" % e, "err")
+
+    def _batch_worker(self, title, pkgs, build_argv):
+        ok_n = 0
+        fail_n = 0
+        for pkg in pkgs:
+            self.after(0, lambda p=pkg: self.log("正在处理：%s …" % p))
+            try:
+                argvs = build_argv(pkg)
+                if isinstance(argvs, list) and argvs and isinstance(argvs[0], str):
+                    argvs = [argvs]
+                for argv in argvs:
+                    rc, out, err = run_cmd(argv, timeout=60)
+                    msg = ((out or "") + (err or "")).strip()
+                    low = msg.lower()
+                    good = rc == 0 and (not msg or "success" in low
+                                        or "deleted" in low or "killed" in low)
+                    if good:
+                        ok_n += 1
+                    else:
+                        fail_n += 1
+                    self.after(0, lambda p=pkg, m=msg, g=good, r=rc:
+                               self.log("%s：%s" % (p, m or ("成功" if g else "返回码 %s" % r)),
+                                        "ok" if g else "err"))
+            except Exception as e:
+                fail_n += 1
+                self.after(0, lambda p=pkg, e=e: self.log("%s 异常：%s" % (p, e), "err"))
+        self.after(0, lambda: self._finish_batch(title, len(pkgs), ok_n, fail_n))
+
+    def _finish_batch(self, title, total, ok_n, fail_n):
+        # 关键：先解除按钮禁用，再刷新列表；refresh 会短暂 busy，加载完由其 finally 恢复
+        self._set_busy(False)
+        if ok_n == total:
+            self.log("%s完成，成功 %d/%d。" % (title, ok_n, total), "ok")
+        else:
+            self.log("%s完成：成功 %d，失败 %d。" % (title, ok_n, fail_n), "warn")
+            if fail_n:
+                self.log("提示：① 系统预装应用用“普通卸载”通常会失败，请改用"
+                         "“强制停用/卸载预装（--user 0）”，该方式可通过“恢复预装”还原；"
+                         "② 若错误含 offline / no devices / closed / 连接断开，"
+                         "请在主界面重新连接设备后再试。", "warn")
+        self.refresh()
+
+    def uninstall_selected(self):
+        def build(pkg):
+            return [self.adb, "-s", self.serial, "uninstall", pkg]
+        self._run_batch("普通卸载", build,
+                        "确定卸载选中的 %d 个应用吗？\n第三方应用会被完整卸载；"
+                        "系统预装应用通常无法用此方式卸载，请改用“强制停用/卸载预装”。")
+
+    def disable_system(self):
+        def build(pkg):
+            return [self.adb, "-s", self.serial, "shell",
+                    "pm uninstall --user 0 " + shlex.quote(pkg)]
+        self._run_batch("强制停用/卸载预装（对当前用户）", build,
+                        "将对选中的 %d 个应用执行 pm uninstall --user 0。\n"
+                        "这会让预装应用在当前用户下消失（可通过“恢复预装”还原），"
+                        "不会删除系统分区文件，相对安全。\n\n确定继续吗？")
+
+    def restore_system(self):
+        def build(pkg):
+            return [self.adb, "-s", self.serial, "shell",
+                    "cmd package install-existing " + shlex.quote(pkg)]
+        self._run_batch("恢复预装", build,
+                        "确定恢复选中的 %d 个预装应用吗？")
+
+    def copy_paths(self):
+        pkgs = self.selected_pkgs()
+        if not pkgs:
+            messagebox.showinfo("提示", "请先选择应用。", parent=self)
+            return
+        lines = []
+        for pkg in pkgs:
+            info = self.pkg_map.get(pkg)
+            paths = "; ".join(info["paths"]) if info else ""
+            lines.append("%s\t%s" % (pkg, paths))
+        text = "\n".join(lines)
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.log("已复制 %d 个应用的包名与 APK 路径到剪贴板。" % len(pkgs), "ok")
+
+    def pull_apks(self):
+        pkgs = self.selected_pkgs()
+        if not pkgs:
+            messagebox.showinfo("提示", "请先选择应用。", parent=self)
+            return
+        local = filedialog.askdirectory(title="选择 APK 保存目录", parent=self)
+        if not local:
+            return
+        self._set_busy(True)
+        self.log("==== 拉取 APK 到 %s ====" % local)
+
+        def work():
+            n = 0
+            for pkg in pkgs:
+                info = self.pkg_map.get(pkg)
+                if not info:
+                    continue
+                for path in info["paths"]:
+                    dst = os.path.join(local, "%s_%s" % (
+                        pkg.replace(".", "_"), os.path.basename(path)))
+                    rc, out, err = run_cmd(
+                        [self.adb, "-s", self.serial, "pull", path, dst], timeout=120)
+                    msg = ((out or "") + (err or "")).strip()
+                    good = rc == 0 and os.path.exists(dst)
+                    if good:
+                        n += 1
+                    self.after(0, lambda p=path, m=msg, g=good:
+                               self.log("%s -> %s" % (p, m or ("成功" if g else "失败")),
+                                        "ok" if g else "err"))
+            self.after(0, lambda: self.log("拉取完成，共 %d 个文件。" % n, "ok"))
+            self.after(0, self._set_busy(False))
+        threading.Thread(target=work, daemon=True).start()
+
+    def delete_apk_files(self):
+        pkgs = self.selected_pkgs()
+        if not pkgs:
+            messagebox.showinfo("提示", "请先选择应用。", parent=self)
+            return
+        if not messagebox.askyesno(
+                "高危操作确认",
+                "将直接删除选中应用在设备上的 APK 文件（需要 root/系统分区可写）。\n"
+                "这不同于卸载：可能导致包管理器状态异常、应用无法更新或系统功能缺失，"
+                "且部分系统分区为只读会删除失败。\n\n"
+                "推荐优先使用“卸载”或“强制停用预装”。确定仍要删除文件吗？",
+                parent=self, icon="warning"):
+            return
+
+        def build(pkg):
+            info = self.pkg_map.get(pkg)
+            if not info:
+                return []
+            return [[self.adb, "-s", self.serial, "shell",
+                     "rm -f " + shlex.quote(p)] for p in info["paths"]]
+        self._run_batch("删除 APK 文件", build, None, danger=True)
+
+
+# ----------------------------------------------------------------------------
+# 主窗口
+# ----------------------------------------------------------------------------
+class App(tk.Tk):
+    @staticmethod
+    def _work_area(sw, sh):
+        """返回排除任务栏/侧边栏后的工作区 (left, top, right, bottom)。
+        若系统 DPI 感知与 Tk 不一致导致坐标尺度不同，按比例换算到 Tk 坐标系。"""
+        try:
+            import ctypes
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+            rc = _RECT()
+            # SPI_GETWORKAREA = 0x0030
+            ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(rc), 0)
+            ww, wh = rc.right - rc.left, rc.bottom - rc.top
+            if ww > 0 and wh > 0 and (abs(ww - sw) > 80 or abs(wh - sh) > 80):
+                sx, sy = sw / float(ww), sh / float(wh)
+                return (int(rc.left * sx), int(rc.top * sy),
+                        int(rc.right * sx), int(rc.bottom * sy))
+            return rc.left, rc.top, rc.right, rc.bottom
+        except Exception:
+            return 0, 0, sw, sh
+
+    def __init__(self):
+        super().__init__()
+        self.title("%s  v1.0" % APP_NAME)
+        # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
+        try:
+            _app_icon = self._load_caishen(256)
+            if _app_icon is not None:
+                self._app_icon = _app_icon
+                self.iconphoto(True, _app_icon)
+        except Exception:
+            pass
+        self.withdraw()  # 启动封面显示期间隐藏主窗
+        # 按“工作区”（自动扣除任务栏/侧边栏）自适应，避免底部被任务栏遮挡
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        wl, wt, wr, wb = self._work_area(sw, sh)
+        aw, ah = wr - wl, wb - wt
+        # 兜底尺寸（启动后 _fit_window 会按内容精确收紧）；给标题栏/任务栏留余量
+        win_w = min(1280, max(1000, int(aw * 0.82)))
+        win_h = min(860, max(640, ah - 56))
+        win_w = min(win_w, aw - 16)
+        win_h = min(win_h, ah - 12)
+        x = wl + max(0, (aw - win_w) // 2)
+        y = wt + 8
+        self.geometry("%dx%d+%d+%d" % (win_w, win_h, x, y))
+        self.minsize(900, 600)
+
+        self.cfg = load_config()
+        self.adb_path = find_adb(self.cfg)
+        self.scrcpy_path = find_scrcpy(self.cfg)
+
+        self.q = queue.Queue()
+        self.devices = []          # [{"serial","state","model"}]
+        self.serial_map = {}       # 下拉显示文本 -> serial
+        self.shell = None
+        self.shell_wanted = False       # 是否希望终端保持连接（意外断开时自动重连）
+        self.shell_retry = 0            # 自动重连次数
+        self.shell_reconnect_timer = None
+        self.cmd_history = []
+        self.hist_index = 0
+        self.cam_facing = 0          # 0=后置 1=前置（软件内记录，用于切换）
+        self.scrcpy_proc = None
+        self.scrcpy_log = None
+        self.op_log_fp = None
+        self._op_log_path = ""
+        self.refreshing = False
+        self.auto_timer = None
+
+        self._setup_style()
+        self._build_ui()
+        self._bind_events()
+        self._open_op_log()
+
+        self._fitted = False
+        self.after(100, self._poll_queue)
+        self.after(300, self._auto_refresh)
+        self.after(1600, self._fit_window)  # 兜底：封面异常时也能收紧
+        self.after(120, lambda: self._dark_titlebar())
+        self._show_splash()
+        self.after(700, self._close_splash)
+        self.after(9000, self._close_splash)  # 保险：异常时也不会一直卡在封面
+
+        if not self.adb_path:
+            self.log("未找到内置 adb.exe，安装包可能不完整，请重新获取完整版本。", "err")
+        if not self.scrcpy_path:
+            self.log("未找到内置投屏组件 scrcpy.exe，投屏功能不可用（其它功能正常）。", "warn")
+        self.log("程序已启动。首次使用请先在安卓主板上开启「USB 调试」并在弹窗中允许本机调试。", "dim")
+
+    # ---------------- 财神图 / 启动封面 ----------------
+    def _load_caishen(self, size):
+        """加载财神徽标并高质量缩放到 size×size，返回 PhotoImage；失败返回 None。"""
+        path = resource_path(os.path.join("assets", "财神徽标.png"))
+        try:
+            from PIL import Image, ImageTk
+            im = Image.open(path).convert("RGBA")
+            im = im.resize((size, size), Image.LANCZOS)
+            return ImageTk.PhotoImage(im)
+        except Exception:
+            try:
+                return tk.PhotoImage(file=path)
+            except Exception:
+                return None
+
+    def _show_splash(self):
+        sp = tk.Toplevel(self)
+        self._splash = sp
+        sp.overrideredirect(True)
+        sp.configure(bg="#fdf3e0")
+        w, h = 380, 420
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        sp.geometry("%dx%d+%d+%d" % (w, h, (sw - w) // 2, (sh - h) // 2))
+        sp.attributes("-topmost", True)
+        img = self._load_caishen(200)
+        if img:
+            self._splash_img = img
+            tk.Label(sp, image=img, bg="#fdf3e0").pack(pady=(36, 16))
+        tk.Label(sp, text=APP_NAME, bg="#fdf3e0", fg="#b45309",
+                 font=("Microsoft YaHei UI", 16, "bold")).pack(pady=(0, 6))
+        tk.Label(sp, text="正在启动，请稍候…", bg="#fdf3e0", fg="#a08a5e",
+                 font=("Microsoft YaHei UI", 9)).pack(side="bottom", pady=20)
+        sp.update_idletasks()
+
+    def _close_splash(self):
+        try:
+            sp = getattr(self, "_splash", None)
+            if sp is not None and sp.winfo_exists():
+                sp.destroy()
+        except Exception:
+            pass
+        try:
+            self.deiconify()
+        except Exception:
+            pass
+        # 窗口显示、按钮完成换行后再精确收紧（只执行一次）
+        if not getattr(self, "_fitted", False):
+            self.after(180, self._fit_window)
+
+    def _fit_window(self):
+        """启动时按内容自然尺寸收紧窗口，消除右侧与终端上方的大片空白；
+        屏幕放不下时退化为工作区大小，上方功能区滚动、终端仍固定底部。"""
+        if getattr(self, "_fitted", False):
+            return
+        self._fitted = True
+        try:
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            wl, wt, wr, wb = self._work_area(sw, sh)
+            aw, ah = wr - wl, wb - wt
+            self.update_idletasks()
+
+            def measure():
+                self.update_idletasks()
+                try:
+                    self._relayout_quick()
+                except Exception:
+                    pass
+                self.update_idletasks()
+                body_w = self.body.winfo_reqwidth()
+                body_h = self.body.winfo_reqheight()
+                term_h = self.term_box.winfo_reqheight()
+                bar_h = self.status_bar.winfo_reqheight()
+                # 34 = 垂直滚动条 + body 左右内边距；26 = body/终端/状态栏间距
+                return body_w, body_h, term_h, bar_h
+
+            # 先给较宽临时宽度让快捷按钮排成多列，再按自然宽高迭代收敛
+            win_w = min(1280, aw - 16)
+            final_h = 800
+            for _ in range(3):
+                self.geometry("%dx%d" % (win_w, max(600, ah - 48)))
+                body_w, body_h, term_h, bar_h = measure()
+                need_w = body_w + self.body_scroll.winfo_reqwidth() + 4
+                need_h = body_h + term_h + bar_h + 26
+                new_w = max(900, min(need_w, aw - 16))
+                final_h = max(600, min(need_h, ah - 12))
+                if abs(new_w - win_w) <= 6:
+                    win_w = new_w
+                    break
+                win_w = new_w
+
+            # 高度按各容器“请求尺寸”精确求和（不依赖 WM 异步应用后的实际高度）
+            header_h = self.header.winfo_reqheight()
+            body_w, body_h, term_h, bar_h = measure()
+            xscroll_h = self.body_xscroll.winfo_reqheight()
+            bottom_h = self.bottom_wrap.winfo_reqheight()
+            if bottom_h < term_h + bar_h:
+                bottom_h = term_h + bar_h + 8
+            final_h = header_h + body_h + xscroll_h + bottom_h + 2
+            final_h = max(600, min(final_h, ah - 48))
+
+            x = wl + max(0, (aw - win_w) // 2)
+            y = wt + 4
+            self.geometry("%dx%d+%d+%d" % (win_w, final_h, x, y))
+            self.minsize(900, 600)
+        except Exception:
+            pass
+
+    # ---------------- UI 构建 ----------------
+    # 明亮清爽的浅色科技配色：浅蓝灰窗口底 + 白色卡片 + 柔和科技蓝
+    C_BG = "#dde5ee"        # 窗口/画布底色（浅蓝灰）
+    C_CARD = "#f4f7fb"      # 卡片/分组底色（柔和微灰蓝，不刺眼）
+    C_INPUT = "#ffffff"    # 输入框底
+    C_BORDER = "#cfdae8"    # 细边框
+    C_FG = "#263247"        # 主文字
+    C_MUTED = "#6b7a90"     # 次要文字
+    C_ACCENT = "#2f6fed"    # 科技蓝（焦点/选中）
+    C_CYAN = "#1d4ed8"      # 分组标题深蓝
+    C_BAR = "#d8e1ec"       # 状态栏底
+    C_HEADER = "#e2eaf5"    # 顶部标题栏
+    C_GOLD = "#b45309"      # 电话（暖橙金）
+
+    def _setup_style(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        default_font = ("Microsoft YaHei UI", 9)
+        self.option_add("*Font", default_font)
+        self.configure(bg=self.C_BG)
+
+        style.configure(".", background=self.C_CARD, foreground=self.C_FG, font=default_font)
+        style.configure("TFrame", background=self.C_CARD)
+        style.configure("Bar.TFrame", background=self.C_BAR)
+        style.configure("TLabel", background=self.C_CARD, foreground=self.C_FG)
+        style.configure("TLabelframe", background=self.C_CARD, bordercolor=self.C_BORDER,
+                         relief="solid", borderwidth=1)
+        style.configure("TLabelframe.Label", background=self.C_CARD,
+                        foreground=self.C_CYAN, font=("Microsoft YaHei UI", 10, "bold"))
+
+        # 普通按钮（实际由 RoundedButton 自绘；此处仅作兜底/原生对话框）
+        style.configure("TButton", background="#ffffff", foreground="#334155",
+                        bordercolor="#c6d2e1", focusthickness=0,
+                        padding=(12, 6), relief="raised")
+        style.map("TButton",
+                  background=[("active", "#e7f0fd"), ("pressed", "#d6e1f0"),
+                              ("disabled", "#f2f5f9")],
+                  foreground=[("active", "#1e3a5f"), ("disabled", "#9aa8ba")],
+                  bordercolor=[("active", "#9db9e2")])
+
+        # 主操作按钮（兜底样式；RoundedButton 识别 Accent 自绘渐变）
+        style.configure("Accent.TButton", background="#2f6fe0", foreground="#ffffff",
+                        bordercolor="#2a62c6", focusthickness=0,
+                        padding=(16, 7), relief="raised",
+                        font=("Microsoft YaHei UI", 9, "bold"))
+        style.map("Accent.TButton",
+                  background=[("active", "#3b79e9"), ("pressed", "#2354b4"),
+                              ("disabled", "#b9c9e2")],
+                  foreground=[("active", "#ffffff"), ("disabled", "#ffffff")])
+
+        # 输入框 / 下拉
+        style.configure("TEntry", fieldbackground=self.C_INPUT, foreground=self.C_FG,
+                        bordercolor="#c6d2e1", insertcolor=self.C_ACCENT, padding=4)
+        style.map("TEntry", bordercolor=[("focus", self.C_ACCENT)],
+                  lightcolor=[("focus", self.C_ACCENT)], darkcolor=[("focus", self.C_ACCENT)])
+        style.configure("TCombobox", fieldbackground=self.C_INPUT, background="#ffffff",
+                        foreground=self.C_FG, bordercolor="#c6d2e1",
+                        arrowcolor=self.C_MUTED, padding=3)
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", self.C_INPUT)],
+                  foreground=[("readonly", self.C_FG)],
+                  bordercolor=[("focus", self.C_ACCENT)],
+                  selectbackground=[("readonly", "#dbeafe")],
+                  selectforeground=[("readonly", "#1e3a8a")])
+        self.option_add("*TCombobox*Listbox.background", self.C_INPUT)
+        self.option_add("*TCombobox*Listbox.foreground", self.C_FG)
+        self.option_add("*TCombobox*Listbox.selectBackground", "#dbeafe")
+        self.option_add("*TCombobox*Listbox.selectForeground", "#1e3a8a")
+
+        # 顶部菜单按钮
+        style.configure("Menu.TMenubutton", background="#e3edfb", foreground="#1e3a5f",
+                        bordercolor="#c6d8f2", focusthickness=0,
+                        padding=(12, 5), relief="flat",
+                        font=("Microsoft YaHei UI", 10, "bold"))
+        style.map("Menu.TMenubutton",
+                  background=[("active", "#d3e4fb")],
+                  foreground=[("active", "#16305c")])
+
+        # 勾选 / 单选
+        style.configure("TCheckbutton", background=self.C_CARD, foreground=self.C_FG,
+                        indicatorcolor="#ffffff", indicatorbackground="#ffffff",
+                        bordercolor="#c6d2e1", focuscolor=self.C_CARD)
+        style.map("TCheckbutton",
+                  indicatorcolor=[("selected", self.C_ACCENT), ("active", "#e7f0fd")],
+                  foreground=[("active", "#1e3a5f")])
+        style.configure("TRadiobutton", background=self.C_CARD, foreground=self.C_FG,
+                        indicatorcolor="#ffffff", focuscolor=self.C_CARD)
+        style.map("TRadiobutton", indicatorcolor=[("selected", self.C_ACCENT)])
+
+        # 滚动条
+        style.configure("Vertical.TScrollbar", background="#cdd8e6",
+                        troughcolor=self.C_BG, bordercolor=self.C_BG,
+                        arrowcolor=self.C_MUTED, gripcount=0)
+        style.map("Vertical.TScrollbar", background=[("active", "#b3c4da")])
+        style.configure("Horizontal.TScrollbar", background="#cdd8e6",
+                        troughcolor=self.C_BG, bordercolor=self.C_BG,
+                        arrowcolor=self.C_MUTED, gripcount=0)
+        style.map("Horizontal.TScrollbar", background=[("active", "#b3c4da")])
+
+        # 表格（文件管理器）
+        style.configure("Treeview", background=self.C_INPUT, fieldbackground=self.C_INPUT,
+                        foreground=self.C_FG, bordercolor=self.C_BORDER, rowheight=26)
+        style.configure("Treeview.Heading", background="#eef3f9", foreground="#1e3a5f",
+                        relief="flat", padding=5, font=("Microsoft YaHei UI", 9, "bold"))
+        style.map("Treeview",
+                  background=[("selected", "#dbeafe")],
+                  foreground=[("selected", "#1e3a8a")])
+        style.map("Treeview.Heading", background=[("active", "#e2ebf7")])
+
+        # 标签文字层级
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 14, "bold"),
+                        foreground="#1e3a5f", background=self.C_CARD)
+        style.configure("Sub.TLabel", font=("Microsoft YaHei UI", 9),
+                        foreground=self.C_MUTED, background=self.C_CARD)
+        style.configure("Status.TLabel", font=("Microsoft YaHei UI", 8),
+                        foreground=self.C_MUTED, background=self.C_BAR)
+
+        # 右键 / 下拉菜单
+        self.option_add("*Menu.background", "#ffffff")
+        self.option_add("*Menu.foreground", self.C_FG)
+        self.option_add("*Menu.activeBackground", "#e3edfd")
+        self.option_add("*Menu.activeForeground", "#1e3a8a")
+        self.option_add("*Menu.borderWidth", 0)
+        self.option_add("*Menu.relief", "flat")
+
+    def _dark_titlebar(self, widget=None):
+        """Windows 10/11 深色标题栏；不支持时静默忽略。"""
+        try:
+            import ctypes
+            w = widget or self
+            hwnd = w.winfo_id()
+            val = ctypes.c_int(1)
+            for attr in (20, 19):
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+        except Exception:
+            pass
+
+    def _build_ui(self):
+        # 顶部标题栏（深蓝 + 青色科技分隔线）
+        header = tk.Frame(self, bg=self.C_HEADER, height=54)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        self.header = header
+        self._logo_img = self._load_caishen(40)
+        if self._logo_img:
+            tk.Label(header, image=self._logo_img, bg=self.C_HEADER).pack(
+                side="left", padx=(14, 8), pady=7)
+        tk.Label(header, text=APP_NAME, bg=self.C_HEADER, fg="#1e3a5f",
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left", padx=(0, 16))
+        tk.Frame(self, height=1, bg="#cdd9e8").pack(fill="x")
+
+        # 菜单：用深色 Menubutton 放在标题栏，避免 Windows 原生菜单栏白条
+        m_set = tk.Menu(self, tearoff=0, bg="#ffffff", fg=self.C_FG,
+                        activebackground=self.C_ACCENT, activeforeground="#ffffff",
+                        borderwidth=0)
+        m_set.add_command(label="运行设置（日志 / 导出）…", command=self.open_settings)
+        m_set.add_command(label="导出当前运行日志…", command=self.export_log)
+        m_set.add_separator()
+        m_set.add_command(label="打开截图目录", command=self.open_shot_dir)
+        m_set.add_command(label="打开日志目录", command=self.open_log_dir)
+        m_help = tk.Menu(self, tearoff=0, bg="#ffffff", fg=self.C_FG,
+                         activebackground=self.C_ACCENT, activeforeground="#ffffff",
+                         borderwidth=0)
+        m_help.add_command(label="使用说明", command=self.show_help)
+        m_help.add_command(label="关于", command=self.show_about)
+
+        menu_box = tk.Frame(header, bg=self.C_HEADER)
+        menu_box.pack(side="left", padx=(6, 0))
+        ttk.Menubutton(menu_box, text="设置 ▾", style="Menu.TMenubutton",
+                       menu=m_set).pack(side="left")
+        ttk.Menubutton(menu_box, text="帮助 ▾", style="Menu.TMenubutton",
+                       menu=m_help).pack(side="left", padx=(8, 0))
+
+        # 底部固定区（终端 + 状态栏）：不随上方功能区滚动，输入框始终可见
+        bottom_wrap = ttk.Frame(self)
+        bottom_wrap.pack(side="bottom", fill="x")
+        self.bottom_wrap = bottom_wrap
+
+        # 上方功能区可垂直 / 水平滚动
+        top_wrap = ttk.Frame(self)
+        top_wrap.pack(side="top", fill="both", expand=True)
+        self.body_canvas = tk.Canvas(top_wrap, highlightthickness=0, borderwidth=0,
+                                     bg=self.C_BG)
+        body_scroll = ttk.Scrollbar(top_wrap, orient="vertical",
+                                    command=self.body_canvas.yview)
+        body_xscroll = ttk.Scrollbar(top_wrap, orient="horizontal",
+                                     command=self.body_canvas.xview)
+        self.body_scroll = body_scroll
+        self.body_xscroll = body_xscroll
+        self.body_canvas.configure(yscrollcommand=body_scroll.set,
+                                   xscrollcommand=body_xscroll.set)
+        body_scroll.pack(side="right", fill="y")
+        body_xscroll.pack(side="bottom", fill="x")
+        self.body_canvas.pack(side="left", fill="both", expand=True)
+        body = ttk.Frame(self.body_canvas, padding=8)
+        self.body = body
+        self._body_win = self.body_canvas.create_window((0, 0), window=body, anchor="nw")
+
+        # ① 设备连接
+        dev_box = ttk.LabelFrame(body, text="① 设备连接（USB / 网络 ADB）", padding=8)
+        dev_box.pack(fill="x")
+
+        row1 = ttk.Frame(dev_box)
+        row1.pack(fill="x")
+        ttk.Button(row1, text="一键启动 ADB 并连接", style="Accent.TButton",
+                   command=self.one_click_connect).pack(side="left")
+        ttk.Button(row1, text="刷新设备", command=lambda: self.refresh_devices()).pack(side="left", padx=(6, 0))
+        self.dev_combo = ttk.Combobox(row1, state="readonly", width=46)
+        self.dev_combo.pack(side="left", padx=6)
+        self.dev_combo.bind("<<ComboboxSelected>>", self.on_device_change)
+        self.btn_shell = ttk.Button(row1, text="连接终端", command=self.toggle_shell)
+        self.btn_shell.pack(side="left")
+        self.auto_var = tk.BooleanVar(value=self.cfg.get("auto_refresh", True))
+        ttk.Checkbutton(row1, text="自动刷新", variable=self.auto_var,
+                        command=self._save_ui_cfg).pack(side="left", padx=8)
+
+        row2 = ttk.Frame(dev_box)
+        row2.pack(fill="x", pady=(6, 0))
+        ttk.Label(row2, text="网络ADB IP（手动输入）：").pack(side="left")
+        self.ip_var = tk.StringVar(value="")  # 不记忆 IP，避免连错主板
+        self.ip_entry = ttk.Entry(row2, textvariable=self.ip_var, width=16)
+        self.ip_entry.pack(side="left")
+        ttk.Label(row2, text="端口").pack(side="left", padx=(6, 2))
+        self.port_var = tk.StringVar(value="5555")
+        ttk.Entry(row2, textvariable=self.port_var, width=6).pack(side="left")
+        ttk.Button(row2, text="连接", command=self.net_connect).pack(side="left", padx=(6, 0))
+        ttk.Button(row2, text="断开网络", command=self.net_disconnect).pack(side="left", padx=(6, 0))
+        ttk.Button(row2, text="无线配对码", command=self.open_pair_window).pack(side="left", padx=(6, 0))
+
+        row2b = ttk.Frame(dev_box)
+        row2b.pack(fill="x", pady=(4, 0))
+        ttk.Button(row2b, text="首次USB激活网络ADB", command=self.usb_to_tcp).pack(side="left")
+        ttk.Button(row2b, text="打开USB调试设置", command=self.open_dev_settings).pack(side="left", padx=(6, 0))
+
+        # ② 投屏
+        cast_box = ttk.LabelFrame(body, text="② 投屏（scrcpy）", padding=8)
+        cast_box.pack(fill="x", pady=(8, 0))
+
+        c1 = ttk.Frame(cast_box)
+        c1.pack(fill="x")
+        self.v_stay = tk.BooleanVar(value=self.cfg.get("stay_awake", True))
+        self.v_off = tk.BooleanVar(value=self.cfg.get("turn_screen_off", False))
+        self.v_full = tk.BooleanVar(value=self.cfg.get("fullscreen", False))
+        self.v_top = tk.BooleanVar(value=self.cfg.get("always_on_top", False))
+        ttk.Checkbutton(c1, text="保持唤醒", variable=self.v_stay, command=self._save_ui_cfg).pack(side="left")
+        ttk.Checkbutton(c1, text="投屏时关闭设备屏幕", variable=self.v_off, command=self._save_ui_cfg).pack(side="left", padx=8)
+        ttk.Checkbutton(c1, text="全屏", variable=self.v_full, command=self._save_ui_cfg).pack(side="left")
+        ttk.Checkbutton(c1, text="窗口置顶", variable=self.v_top, command=self._save_ui_cfg).pack(side="left", padx=8)
+
+        ttk.Label(c1, text="最大分辨率").pack(side="left", padx=(12, 2))
+        self.size_var = tk.StringVar(value=self.cfg.get("max_size", "原始"))
+        ttk.Combobox(c1, textvariable=self.size_var, width=8, state="readonly",
+                     values=["原始", "1920", "1280", "1024", "800"]).pack(side="left")
+        ttk.Label(c1, text="码率Mbps").pack(side="left", padx=(8, 2))
+        self.bitrate_var = tk.StringVar(value=str(self.cfg.get("bitrate", "8")))
+        ttk.Entry(c1, textvariable=self.bitrate_var, width=5).pack(side="left")
+        ttk.Label(c1, text="窗口标题").pack(side="left", padx=(8, 2))
+        self.title_var = tk.StringVar(value=self.cfg.get("window_title", "ADB投屏"))
+        ttk.Entry(c1, textvariable=self.title_var, width=16).pack(side="left")
+
+        c2 = ttk.Frame(cast_box)
+        c2.pack(fill="x", pady=(6, 0))
+        ttk.Label(c2, text="额外参数：").pack(side="left")
+        self.extra_var = tk.StringVar(value=self.cfg.get("extra_args", ""))
+        ttk.Entry(c2, textvariable=self.extra_var).pack(side="left", fill="x", expand=True)
+        self.btn_cast = ttk.Button(c2, text="▶ 一键投屏", style="Accent.TButton",
+                                   command=self.toggle_scrcpy)
+        self.btn_cast.pack(side="left", padx=(8, 0))
+
+        # ③ 快捷操作
+        quick_box = ttk.LabelFrame(body, text="③ 常用调试操作（命令在下方终端执行）", padding=8)
+        quick_box.pack(fill="x", pady=(8, 0))
+        buttons = [
+            ("设备信息", "info"),
+            ("网络信息", "netinfo"),
+            ("实时日志 logcat", "logcat"),
+            ("清空日志", "logcat_clear"),
+            ("唤醒屏幕", "wake"),
+            ("熄灭屏幕", "sleep"),
+            ("保持常亮", "stayon"),
+            ("取消常亮", "stayoff"),
+            ("截图保存", "shot"),
+            ("安装APK", "apk"),
+            ("推送文件", "push"),
+            ("拉取文件", "pull"),
+            ("重启设备", "reboot"),
+            ("重启到Recovery", "recovery"),
+            ("🧰 调试工具箱", "toolbox"),
+        ]
+        # 快捷按钮按容器宽度自动换行列数（高 DPI / 窄屏下不会把后几列挤出可视区）
+        self._quick_btns = []
+        for text, key in buttons:
+            b = ttk.Button(quick_box, text=text,
+                           command=lambda k=key: self.quick_action(k))
+            self._quick_btns.append(b)
+        _quick_state = {"cols": 0}
+
+        def _relayout_quick(_event=None):
+            try:
+                avail = quick_box.winfo_width() - 18
+            except Exception:
+                avail = 0
+            if avail <= 0:
+                return
+            # 按最宽按钮估算列数；按钮保持自然宽度、左对齐，不拉伸留白
+            try:
+                btn_w = max(b.winfo_reqwidth() for b in self._quick_btns)
+            except Exception:
+                btn_w = 150
+            step = btn_w + 10
+            cols = max(2, min(7, int(avail // step)))
+            if cols == _quick_state["cols"]:
+                return
+            _quick_state["cols"] = cols
+            for c in range(7):
+                quick_box.columnconfigure(c, weight=0)
+            for i, b in enumerate(self._quick_btns):
+                r, c = divmod(i, cols)
+                b.grid(row=r, column=c, padx=4, pady=4, sticky="w")
+
+        quick_box.bind("<Configure>",
+                       lambda e: self.after(40, _relayout_quick))
+        self._relayout_quick = _relayout_quick
+        self.after(200, _relayout_quick)
+
+        # ④ 终端
+        # 用经典 LabelFrame：它支持 wm manage 弹出为独立窗口（ttk.LabelFrame 不支持）
+        term_box = tk.LabelFrame(
+            bottom_wrap, text="④ ADB Shell 终端（Enter 发送 · Shift+Enter 换行 · ↑↓ 历史 · Ctrl+C 中断）",
+            padx=10, pady=8, bg=self.C_CARD, fg=self.C_CYAN,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=self.C_BORDER, highlightcolor=self.C_ACCENT)
+        term_box.pack(side="top", fill="x", padx=8, pady=(8, 0))
+        self.term_box = term_box
+        self.term_detached = False
+        self._term_pack_info = {"fill": "x", "padx": 8, "pady": (8, 0)}
+
+        self.term = tk.Text(term_box, wrap="char", height=9,
+                            bg="#eef2f7", fg="#334155", insertbackground=self.C_CYAN,
+                            font=("Consolas", 10), relief="flat", padx=8, pady=6,
+                            highlightthickness=1, highlightbackground=self.C_BORDER)
+        self.term.pack(fill="x")
+        self.term.tag_config("cmd", foreground="#1d4ed8", font=("Consolas", 10, "bold"))
+        self.term.tag_config("ok", foreground="#15803d")
+        self.term.tag_config("err", foreground="#dc2626")
+        self.term.tag_config("warn", foreground="#b45309")
+        self.term.tag_config("dim", foreground="#475569")
+        self.term.configure(state="disabled")
+
+        input_row = ttk.Frame(term_box)
+        input_row.pack(fill="x", pady=(6, 0))
+        top_line = ttk.Frame(input_row)
+        top_line.pack(fill="x")
+        ttk.Label(top_line, text=">", font=("Consolas", 10, "bold")).pack(
+            side="left", anchor="n", pady=(3, 0))
+        input_wrap = tk.Frame(top_line, bg=self.C_BORDER, bd=1)
+        input_wrap.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self.cmd_entry = tk.Text(input_wrap, height=2, font=("Consolas", 10),
+                                 wrap="none", relief="flat", borderwidth=0,
+                                 highlightthickness=0, bg=self.C_INPUT,
+                                 fg=self.C_FG, insertbackground=self.C_CYAN)
+        self.cmd_entry.pack(fill="x")
+
+        btn_line = ttk.Frame(input_row)
+        btn_line.pack(fill="x", pady=(5, 0))
+        ttk.Button(btn_line, text="发送(Enter)", command=self.send_command).pack(side="left")
+        ttk.Button(btn_line, text="中断 Ctrl+C", command=self.send_interrupt).pack(side="left", padx=(6, 0))
+        ttk.Button(btn_line, text="🔄 重连", command=self.reconnect_shell).pack(side="left", padx=(6, 0))
+        ttk.Button(btn_line, text="清屏", command=self.clear_term).pack(side="left", padx=(6, 0))
+        self.btn_detach = ttk.Button(btn_line, text="⤢ 独立窗口", command=self.detach_term)
+        self.btn_detach.pack(side="right")
+
+        # 状态栏（必须在 canvas/滚动条之前参与 pack 分配，否则会被挤到右侧竖条）
+        self.status_var = tk.StringVar(value="就绪")
+        bar = ttk.Frame(bottom_wrap, style="Bar.TFrame", relief="flat")
+        bar.pack(side="bottom", fill="x")
+        self.status_bar = bar
+        ttk.Label(bar, textvariable=self.status_var, style="Status.TLabel",
+                  padding=(8, 3)).pack(side="left")
+        self.adb_status_var = tk.StringVar(value="ADB：未检测")
+        ttk.Label(bar, textvariable=self.adb_status_var, style="Status.TLabel",
+                  padding=(8, 3)).pack(side="right")
+
+        # 宽窗口：内层铺满视口；窄窗口：按内容自然宽度，出现横向滚动而不裁切
+        def _on_body_canvas_configure(event):
+            self.body_canvas.itemconfig(self._body_win, width=event.width)
+            body.update_idletasks()
+            req_w = body.winfo_reqwidth()
+            req_h = body.winfo_reqheight()
+            self.body_canvas.itemconfig(
+                self._body_win,
+                width=max(event.width, req_w),
+                height=max(event.height, req_h))
+        self.body_canvas.bind("<Configure>", _on_body_canvas_configure)
+        body.bind("<Configure>", lambda e: self.body_canvas.configure(
+            scrollregion=self.body_canvas.bbox("all")))
+
+        def _on_body_wheel(event):
+            w = self.winfo_containing(event.x_root, event.y_root)
+            if w is None:
+                return
+            try:
+                if w.winfo_toplevel() is not self:
+                    return
+            except tk.TclError:
+                return
+            # 终端日志/输入框内部自行滚动，不联动外层画布
+            node = w
+            while node is not None:
+                if node is self.term or node is self.cmd_entry:
+                    return
+                node = getattr(node, "master", None)
+            self.body_canvas.yview_scroll(int(-event.delta / 120), "units")
+        self.bind_all("<MouseWheel>", _on_body_wheel)
+
+    def _bind_events(self):
+        self.cmd_entry.bind("<Return>", self._on_input_return)
+        self.cmd_entry.bind("<Up>", self.history_up)
+        self.cmd_entry.bind("<Down>", self.history_down)
+        self.cmd_entry.bind("<Control-c>", self.on_entry_copy_or_interrupt)
+        # 显式接管粘贴（Ctrl+V / 右键菜单都走 _paste），阻止默认行为，避免重复插入
+        self.cmd_entry.bind("<Control-v>", self._paste)
+        self.cmd_entry.bind("<Control-V>", self._paste)
+        # 终端右键菜单
+        self.term_menu = tk.Menu(self, tearoff=0)
+        self.term_menu.add_command(label="复制", command=self.term_copy)
+        self.term_menu.add_command(label="全选", command=self.term_select_all)
+        self.term.bind("<Button-3>", self._term_right_click)
+        self.cmd_entry.bind("<Button-3>", self._entry_right_click)
+
+    def _on_input_return(self, event):
+        # Shift+Enter 换行；普通 Enter 发送
+        if event.state & 0x0001:
+            return None
+        self.send_command()
+        return "break"
+
+    # ---------------- 配置 ----------------
+    def _save_ui_cfg(self):
+        self.cfg.update({
+            "stay_awake": self.v_stay.get(),
+            "turn_screen_off": self.v_off.get(),
+            "fullscreen": self.v_full.get(),
+            "always_on_top": self.v_top.get(),
+            "max_size": self.size_var.get(),
+            "bitrate": self.bitrate_var.get(),
+            "window_title": self.title_var.get(),
+            "extra_args": self.extra_var.get(),
+            "auto_refresh": self.auto_var.get(),
+        })
+        save_config(self.cfg)
+
+    def open_settings(self):
+        win = tk.Toplevel(self)
+        win.configure(bg="#dde5ee")
+        win.title("运行设置")
+        win.geometry("580x340")
+        win.resizable(False, False)
+        win.transient(self)
+        win.grab_set()
+
+        ttk.Label(win, text="ADB 与投屏组件已内置，无需单独安装或指定路径。",
+                  font=("Microsoft YaHei UI", 10, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=18, pady=(18, 8))
+
+        adb_ok = bool(self.adb_path) and os.path.isfile(self.adb_path)
+        scr_ok = bool(self.scrcpy_path) and os.path.isfile(self.scrcpy_path)
+        ttk.Label(win, text="ADB 调试组件：%s" % ("已内置 ✓" if adb_ok else "缺失（安装包可能不完整）"),
+                  foreground="#15803d" if adb_ok else "#dc2626").grid(
+            row=1, column=0, columnspan=3, sticky="w", padx=24, pady=2)
+        ttk.Label(win, text="投屏组件 scrcpy：%s" % ("已内置 ✓" if scr_ok else "缺失（安装包可能不完整）"),
+                  foreground="#15803d" if scr_ok else "#dc2626").grid(
+            row=2, column=0, columnspan=3, sticky="w", padx=24, pady=2)
+
+        log_var = tk.BooleanVar(value=bool(self.cfg.get("enable_log_file")))
+
+        def on_toggle_log():
+            self.cfg["enable_log_file"] = bool(log_var.get())
+            save_config(self.cfg)
+            if self.cfg["enable_log_file"]:
+                self._open_op_log()
+                if self._op_log_path:
+                    self.log("已开启运行日志，文件：%s" % self._op_log_path, "ok")
+            else:
+                self._close_op_log()
+                self.log("已关闭运行日志，不再写入文件。", "dim")
+
+        ttk.Checkbutton(
+            win,
+            text="启用运行日志（默认关闭；排查问题时勾选，将记录到 logs 目录）",
+            variable=log_var, command=on_toggle_log).grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=16, pady=(16, 4))
+        ttk.Label(win,
+                  text="日志默认不生成。需要反馈问题时，可勾选后复现操作，或直接点下方“导出当前日志”。",
+                  foreground="#64748b").grid(row=4, column=0, columnspan=3, sticky="w", padx=24)
+
+        btns = tk.Frame(win, bg="#dde5ee")
+        btns.grid(row=5, column=0, columnspan=3, sticky="e", padx=16, pady=20)
+        ttk.Button(btns, text="导出当前日志…", command=self.export_log).pack(side="left", padx=6)
+        ttk.Button(btns, text="打开日志目录", command=self.open_log_dir).pack(side="left", padx=6)
+        ttk.Button(btns, text="完成", command=win.destroy).pack(side="left", padx=6)
+
+        win.update_idletasks()
+        w, h = win.winfo_width(), win.winfo_height()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry("%dx%d+%d+%d" % (w, h, (sw - w) // 2, (sh - h) // 2))
+
+    def export_log(self):
+        """把终端当前全部内容另存为 md/txt，供客户反馈问题。"""
+        try:
+            content = self.term.get("1.0", "end-1c")
+        except Exception:
+            content = ""
+        if not content.strip():
+            messagebox.showinfo("导出日志", "当前没有可导出的日志内容。")
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出运行日志",
+            defaultextension=".md",
+            initialfile="运行日志_%s.md" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+            filetypes=[("Markdown/文本", "*.md *.txt"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.log("日志已导出：%s" % path, "ok")
+            messagebox.showinfo("导出成功", "日志已保存到：\n%s" % path)
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e))
+
+    def open_log_dir(self):
+        if not os.path.isdir(LOG_DIR):
+            messagebox.showinfo(
+                "日志目录",
+                "当前未开启文件日志，logs 目录尚未生成。\n"
+                "需要记录时，请在「设置 → 运行设置」中勾选“启用运行日志”。")
+            return
+        try:
+            os.startfile(LOG_DIR)
+        except Exception as e:
+            messagebox.showerror("打开失败", str(e))
+
+    def open_shot_dir(self):
+        d = self.cfg.get("screenshot_dir") or SHOT_DIR_DEFAULT
+        os.makedirs(d, exist_ok=True)
+        os.startfile(d)
+
+    def show_help(self):
+        messagebox.showinfo(
+            "使用说明",
+            "1. 安卓主板：设置 → 关于本机 → 连续点击“版本号”7次开启开发者选项；\n"
+            "   进入开发者选项，打开“USB 调试”，用数据线连接电脑，主板弹窗点“允许”。\n"
+            "2. 点【一键启动 ADB 并连接】，设备出现在下拉框即连接成功。\n"
+            "3. 点【一键投屏】即可显示主板画面；勾选“投屏时关闭设备屏幕”可省电。\n"
+            "4. 下方终端可直接输入 shell 命令（如 ls、getprop、logcat），\n"
+            "   ↑↓ 翻历史，Ctrl+C 中断当前命令（如 logcat）。\n"
+            "   投屏与终端可同时使用；若投屏后键盘输入进了投屏画面，\n"
+            "   用鼠标点一下终端输入框即可。终端若因 adb 重启短暂断开会自动重连。\n"
+            "5. 网络 ADB（免 USB 线）：主板先连 WiFi 或插网线，USB 连着时点\n"
+            "   【首次USB激活网络ADB】，成功后即可拔线；以后直接输入 IP 点【连接】。\n"
+            "   普通 IP 连接不需要配对码。若主板“无线调试”里有“使用配对码配对设备”，\n"
+            "   点【无线配对码】，填入弹窗中的配对 IP/端口和 6 位码，配对成功后自动连接。\n"
+            "   注意：重启主板后网络监听可能失效，需重新插 USB 激活一次。\n"
+            "6. 截图、装 APK、文件推送/拉取均在“常用调试操作”区。\n"
+            "7. 本软件内置 adb、scrcpy 等开源组件（Apache-2.0 许可），"
+            "完整许可与来源见【帮助 → 关于 → 开源许可】。\n\n"
+            "注意：若设备显示 unauthorized，请在主板屏幕上勾选“一律允许”并确定。",
+        )
+
+    def show_about(self):
+        win = tk.Toplevel(self)
+        win.title("关于")
+        win.configure(bg=self.C_CARD)
+        win.resizable(False, False)
+        win.transient(self)
+        img = self._load_caishen(104)
+        if img:
+            self._about_img = img
+            tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
+        tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
+                 font=("Microsoft YaHei UI", 14, "bold")).pack()
+        tk.Label(win, text="v1.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win,
+                 text="内置 adb（Google）与 scrcpy（Genymobile），均为 Apache-2.0 开源组件。",
+                 bg=self.C_CARD, fg=self.C_FG, wraplength=400, justify="center").pack(pady=(0, 2))
+        tk.Label(win, text="本工具仅用于设备调试。",
+                 bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(0, 14))
+        btn_row = tk.Frame(win, bg=self.C_CARD)
+        btn_row.pack(pady=(0, 16))
+        ttk.Button(btn_row, text="开源许可", command=self.show_licenses).pack(side="left", padx=8)
+        ttk.Button(btn_row, text="确定", command=win.destroy).pack(side="left", padx=8)
+        win.update_idletasks()
+        w, h = win.winfo_width(), win.winfo_height()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        win.geometry("%dx%d+%d+%d" % (w, h, (sw - w) // 2, (sh - h) // 2))
+
+    def _load_license_text(self):
+        path = resource_path(os.path.join("tools", "开源组件许可说明.txt"))
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            return (
+                "本软件内置 adb（Google，Apache-2.0）与 scrcpy（Genymobile，Apache-2.0）。\n"
+                "完整许可说明见 tools/开源组件许可说明.txt，或访问：\n"
+                "https://www.apache.org/licenses/LICENSE-2.0\n"
+            )
+
+    def show_licenses(self):
+        win = tk.Toplevel(self)
+        win.title("开源组件与许可")
+        win.configure(bg=self.C_CARD)
+        win.transient(self)
+        win.grab_set()
+        win.geometry("700x560")
+
+        top = tk.Frame(win, bg=self.C_CARD)
+        top.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(top, text="开源组件与许可说明", bg=self.C_CARD, fg=self.C_CYAN,
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+
+        body = tk.Frame(win, bg=self.C_CARD)
+        body.pack(fill="both", expand=True, padx=14)
+        txt = tk.Text(body, wrap="word", bg="#ffffff", fg="#1f2937",
+                      font=("Microsoft YaHei UI", 9), relief="flat",
+                      padx=12, pady=10, spacing1=2)
+        sb = ttk.Scrollbar(body, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        txt.insert("1.0", self._load_license_text())
+        txt.configure(state="disabled")
+
+        bar = tk.Frame(win, bg=self.C_CARD)
+        bar.pack(fill="x", padx=14, pady=12)
+
+        def open_tool_file(rel):
+            p = resource_path(rel)
+            if os.path.isfile(p):
+                try:
+                    os.startfile(p)
+                except Exception as e:
+                    messagebox.showerror("打开失败", str(e), parent=win)
+            else:
+                messagebox.showinfo("提示", "未找到许可文件：\n%s" % p, parent=win)
+
+        def copy_all():
+            self.clipboard_clear()
+            self.clipboard_append(self._load_license_text())
+            messagebox.showinfo("已复制", "许可说明已复制到剪贴板。", parent=win)
+
+        ttk.Button(bar, text="scrcpy 许可证",
+                   command=lambda: open_tool_file(os.path.join("tools", "scrcpy", "LICENSE.txt"))
+                   ).pack(side="left", padx=4)
+        ttk.Button(bar, text="adb 许可声明",
+                   command=lambda: open_tool_file(os.path.join("tools", "platform-tools", "NOTICE.txt"))
+                   ).pack(side="left", padx=4)
+        ttk.Button(bar, text="Apache-2.0 全文(网页)",
+                   command=lambda: webbrowser.open("https://www.apache.org/licenses/LICENSE-2.0")
+                   ).pack(side="left", padx=4)
+        ttk.Button(bar, text="复制全部", command=copy_all).pack(side="right", padx=4)
+        ttk.Button(bar, text="关闭", command=win.destroy).pack(side="right", padx=4)
+
+        win.update_idletasks()
+        w, h = win.winfo_width(), win.winfo_height()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        win.geometry("%dx%d+%d+%d" % (w, h, (sw - w) // 2, (sh - h) // 2))
+
+    # ---------------- 终端输出 ----------------
+    def log(self, text, tag="dim"):
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        line = "[%s] %s\n" % (ts, text)
+        self._append_text(line, tag)
+        self._write_op_log(line)
+
+    def _write_op_log(self, line):
+        """开启文件日志时，把操作记录同步追加到 logs 目录。"""
+        fp = getattr(self, "op_log_fp", None)
+        if not fp:
+            return
+        try:
+            fp.write(line)
+            fp.flush()
+        except Exception:
+            pass
+
+    def _open_op_log(self):
+        self._close_op_log()
+        if not self.cfg.get("enable_log_file"):
+            return
+        d = ensure_log_dir()
+        if not d:
+            return
+        path = os.path.join(
+            d, "运行日志_%s.log" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+        try:
+            self.op_log_fp = open(path, "a", encoding="utf-8")
+            self._op_log_path = path
+        except Exception:
+            self.op_log_fp = None
+            self._op_log_path = ""
+
+    def _close_op_log(self):
+        if self.op_log_fp:
+            try:
+                self.op_log_fp.close()
+            except Exception:
+                pass
+        self.op_log_fp = None
+
+    def _append_text(self, text, tag=None):
+        self.term.configure(state="normal")
+        if tag:
+            self.term.insert("end", text, tag)
+        else:
+            self.term.insert("end", text)
+        self.term.configure(state="disabled")
+        # 始终跟随最新输出滚动到底部
+        self.term.see("end")
+
+    # 主板返回内容中常见的错误关键词（命中整行标红）
+    _ERR_RE = re.compile(
+        r"(error|failed|failure|denied|permission denied|not found|"
+        r"no such file|cannot|unable|invalid|refused|exception|fatal|"
+        r"timed out|command not found|错误|失败|拒绝|不存在|无法|权限|超时)",
+        re.I)
+
+    def _append_shell_output(self, data):
+        """写入主板返回；对错误行整行标红，普通返回保持浅灰，与蓝色命令区分。"""
+        if not data:
+            return
+        self.term.configure(state="normal")
+        try:
+            start_line = int(self.term.index("end-1c").split(".")[0])
+        except tk.TclError:
+            start_line = 1
+        self.term.insert("end", data)
+        try:
+            end_line = int(self.term.index("end-1c").split(".")[0])
+        except tk.TclError:
+            end_line = start_line
+        for ln in range(start_line, end_line + 1):
+            try:
+                line = self.term.get("%d.0" % ln, "%d.end" % ln)
+            except tk.TclError:
+                continue
+            if self._ERR_RE.search(line):
+                self.term.tag_add("err", "%d.0" % ln, "%d.end+1c" % ln)
+        self.term.configure(state="disabled")
+        self.term.see("end")
+
+    def clear_term(self):
+        self.term.configure(state="normal")
+        self.term.delete("1.0", "end")
+        self.term.configure(state="disabled")
+
+    def detach_term(self):
+        """把终端区弹出为独立大窗口；再次点击或关闭窗口则收回主界面。"""
+        if self.term_detached:
+            self.attach_term()
+            return
+        # 必须先解除 pack 布局，再 wm manage，否则窗口可能不显示或尺寸异常
+        self.term_box.pack_forget()
+        self.term_detached = True
+        try:
+            self.tk.call("wm", "manage", self.term_box)
+        except tk.TclError:
+            self.term_detached = False
+            self.term_box.pack(**self._term_pack_info)
+            messagebox.showerror("提示", "当前系统不支持把终端弹出为独立窗口。")
+            return
+        # 独立窗口中让日志区占满剩余空间，输入框/按钮固定在底部
+        self.term.pack_configure(fill="both", expand=True)
+        self.update_idletasks()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(1040, max(720, int(sw * 0.72)))
+        h = min(760, max(520, int(sh * 0.78)))
+        x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 2 - 20)
+        self.tk.call("wm", "geometry", self.term_box, "%dx%d+%d+%d" % (w, h, x, y))
+        self.tk.call("wm", "title", self.term_box, "ADB Shell 终端（独立窗口）")
+        self.tk.call("wm", "protocol", self.term_box,
+                     "WM_DELETE_WINDOW", self.attach_term)
+        # 强制显示、置顶并抢焦点，避免弹出后“整个窗口消失”
+        self.tk.call("wm", "deiconify", self.term_box)
+        self.tk.call("wm", "state", self.term_box, "normal")
+        self.term_box.lift()
+        self.btn_detach.configure(text="⤓ 收回主界面")
+        self.term.focus_set()
+        self.after(60, lambda: self._dark_titlebar(self.term_box))
+
+    def attach_term(self):
+        if not self.term_detached:
+            return
+        self.term_detached = False
+        try:
+            self.tk.call("wm", "forget", self.term_box)
+        except tk.TclError:
+            pass
+        self.update_idletasks()
+        self.term_box.pack(**self._term_pack_info)
+        # 收回主界面后日志区恢复固定高度，避免挤占上方功能区
+        self.term.pack_configure(fill="x", expand=False)
+        self.update_idletasks()
+        self.btn_detach.configure(text="⤢ 独立窗口")
+        self.term.focus_set()
+
+    def term_copy(self):
+        try:
+            sel = self.term.get("sel.first", "sel.last")
+            self.clipboard_clear()
+            self.clipboard_append(sel)
+        except tk.TclError:
+            pass
+
+    def term_select_all(self):
+        self.term.tag_add("sel", "1.0", "end-1c")
+
+    def _term_right_click(self, event):
+        self.term_menu.tk_popup(event.x_root, event.y_root)
+
+    def _entry_right_click(self, event):
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="粘贴", command=self._paste)
+        m.add_command(label="全选",
+                      command=lambda: self.cmd_entry.tag_add("sel", "1.0", "end-1c"))
+        m.tk_popup(event.x_root, event.y_root)
+
+    def _paste(self, event=None):
+        """统一粘贴：CRLF 归一、去掉首尾多余换行、替换选中内容。
+        返回 break 阻止 Text 默认粘贴，保证只插入一次。"""
+        try:
+            text = self.cmd_entry.clipboard_get()
+        except tk.TclError:
+            return "break"
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        text = text.strip("\n")
+        try:
+            self.cmd_entry.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        self.cmd_entry.insert("insert", text)
+        self.cmd_entry.see("insert")
+        return "break"
+
+    def on_entry_copy_or_interrupt(self, event):
+        # 输入框有选中文字时执行复制，否则发送 Ctrl+C 中断
+        try:
+            if self.cmd_entry.tag_ranges("sel"):
+                self.clipboard_clear()
+                self.clipboard_append(
+                    self.cmd_entry.get("sel.first", "sel.last"))
+                return "break"
+        except tk.TclError:
+            pass
+        self.send_interrupt()
+        return "break"
+
+    # ---------------- 设备管理 ----------------
+    def _update_adb_status(self):
+        if self.adb_path:
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass and os.path.normcase(self.adb_path).startswith(os.path.normcase(meipass)):
+                self.adb_status_var.set("ADB：已内置")
+            else:
+                self.adb_status_var.set("ADB：%s" % self.adb_path)
+        else:
+            self.adb_status_var.set("ADB：未找到（安装包可能不完整）")
+
+    def current_serial(self):
+        txt = self.dev_combo.get()
+        return self.serial_map.get(txt, "")
+
+    def one_click_connect(self):
+        if not self.adb_path:
+            messagebox.showerror("缺少 ADB", "未找到内置 adb.exe，安装包可能不完整，请重新获取完整版本。")
+            return
+        self.status_var.set("正在启动 ADB 服务…")
+        self.log("正在启动 ADB 服务…")
+        threading.Thread(target=self._one_click_worker, daemon=True).start()
+
+    def _one_click_worker(self):
+        rc, out, err = run_cmd([self.adb_path, "start-server"], timeout=20)
+        if rc != 0:
+            self.q.put(("log", "adb start-server 失败：%s" % (err or out), "err"))
+        self.refresh_devices()
+
+    def refresh_devices(self, auto=False):
+        if not self.adb_path or self.refreshing:
+            return
+        self.refreshing = True
+        threading.Thread(target=self._refresh_worker, args=(auto,), daemon=True).start()
+
+    def _refresh_worker(self, auto):
+        rc, out, err = run_cmd([self.adb_path, "devices", "-l"], timeout=15)
+        devs = []
+        if rc == 0:
+            for line in out.splitlines()[1:]:
+                line = line.strip()
+                if not line or line.startswith("*"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    serial, state = parts[0], parts[1]
+                    model = ""
+                    for p in parts[2:]:
+                        if p.startswith("model:"):
+                            model = p.split(":", 1)[1]
+                    devs.append({"serial": serial, "state": state, "model": model or serial})
+        else:
+            self.q.put(("log", "读取设备列表失败：%s" % err, "err"))
+        self.q.put(("devices", devs))
+        self.refreshing = False
+
+    def update_devices(self, devs):
+        self.devices = devs
+        self.serial_map = {}
+        labels = []
+        prev = self.current_serial()
+        selected = ""
+        for d in devs:
+            label = "%s  [%s]  %s" % (d["model"], d["state"], d["serial"])
+            labels.append(label)
+            self.serial_map[label] = d["serial"]
+            if d["serial"] == prev:
+                selected = label
+        self.dev_combo["values"] = labels
+        if selected:
+            self.dev_combo.set(selected)
+        elif labels:
+            # 优先选择 device 状态
+            pref = next((l for l in labels if "[device]" in l), labels[0])
+            self.dev_combo.set(pref)
+            selected = pref
+        else:
+            self.dev_combo.set("")
+
+        n_ok = sum(1 for d in devs if d["state"] == "device")
+        if devs:
+            self.status_var.set("发现 %d 台设备，%d 台可用" % (len(devs), n_ok))
+            for d in devs:
+                if d["state"] == "unauthorized":
+                    self.log("设备 %s 未授权：请在主板屏幕勾选“一律允许使用这台计算机进行调试”。"
+                             % d["serial"], "warn")
+                elif d["state"] == "offline":
+                    self.log("设备 %s 处于 offline 状态，可尝试重新插拔 USB 或执行 adb kill-server。"
+                             % d["serial"], "warn")
+            if n_ok:
+                if not self.shell_wanted and not self.shell:
+                    # 首次发现可用设备，自动连接终端
+                    self.shell_wanted = True
+                    self.connect_shell()
+                elif self.shell_wanted and not self.shell and self.shell_reconnect_timer is None:
+                    # 设备恢复在线，但重连定时器未运行（如 USB 重插、网络恢复）
+                    self._schedule_reconnect()
+        else:
+            self.status_var.set("未发现设备")
+
+    def on_device_change(self, event=None):
+        # 用户手动切换设备：若终端处于保持连接状态，则重连到新设备
+        if self.shell_wanted:
+            self.connect_shell()
+
+    def net_connect(self):
+        ip = self.ip_var.get().strip()
+        port = self.port_var.get().strip() or "5555"
+        if not ip:
+            messagebox.showwarning("提示", "请输入设备 IP 地址，例如 192.168.1.100")
+            return
+        if ":" not in ip:
+            ip = "%s:%s" % (ip, port)
+        # IP 仅本次使用，不写入配置，避免换主板后误连
+        self.log("正在连接网络设备 %s …" % ip)
+        threading.Thread(target=self._net_connect_worker, args=(ip,), daemon=True).start()
+
+    def _net_connect_worker(self, ip):
+        rc, out, err = run_cmd([self.adb_path, "connect", ip], timeout=15)
+        msg = (out or err).strip()
+        self.q.put(("log", "adb connect %s -> %s" % (ip, msg),
+                    "ok" if rc == 0 and "connected" in msg.lower() else "warn"))
+        self.refresh_devices()
+
+    def net_disconnect(self):
+        ip = self.ip_var.get().strip()
+        if not ip:
+            return
+        if ":" not in ip:
+            ip = "%s:%s" % (ip, self.port_var.get().strip() or "5555")
+        threading.Thread(target=lambda: (
+            run_cmd([self.adb_path, "disconnect", ip], timeout=10),
+            self.refresh_devices()), daemon=True).start()
+        self.log("已断开 %s" % ip)
+
+    def usb_to_tcp(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先通过 USB 连接并选择设备。")
+            return
+        self.log("正在将 %s 切换到网络 ADB（端口 5555）…" % serial)
+        threading.Thread(target=self._usb_tcp_worker, args=(serial,), daemon=True).start()
+
+    def _usb_tcp_worker(self, serial):
+        import re
+        # 1) 先确认主板已有可用 IP（WiFi/网线），没有则不做无意义的 tcpip 切换
+        ip = ""
+        iface_used = ""
+        for iface in ("wlan0", "eth0"):
+            rc, out, err = run_cmd(
+                [self.adb_path, "-s", serial, "shell",
+                 "ip -f inet addr show %s" % iface], timeout=10)
+            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out or "")
+            if m and not m.group(1).startswith("127."):
+                ip, iface_used = m.group(1), iface
+                break
+        if not ip:
+            self.q.put(("log",
+                        "主板当前没有可用网络 IP（WiFi 未连接、网口未插线）。"
+                        "请先让主板联网（连 WiFi 或插网线），再点“USB 一键转网络”。",
+                        "err"))
+            return
+
+        # 2) 切换到 tcpip 模式（部分设备会断开 USB 调试，属正常现象）
+        rc, out, err = run_cmd([self.adb_path, "-s", serial, "tcpip", "5555"], timeout=15)
+        if rc != 0:
+            self.q.put(("log", "tcpip 切换失败：%s" % (err or out), "err"))
+            return
+        self.q.put(("log", "已开启网络 ADB 监听（5555），等待设备网络就绪…", "dim"))
+        time.sleep(2.0)
+
+        # 3) 重新取一次 IP（切换后网卡可能刷新）
+        for iface in ("wlan0", "eth0"):
+            rc, out, err = run_cmd(
+                [self.adb_path, "-s", serial, "shell",
+                 "ip -f inet addr show %s" % iface], timeout=10)
+            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out or "")
+            if m and not m.group(1).startswith("127."):
+                ip, iface_used = m.group(1), iface
+                break
+
+        self.q.put(("set_ip", ip))
+        rc, out, err = run_cmd([self.adb_path, "connect", "%s:5555" % ip], timeout=15)
+        msg = (out or err or "").strip()
+        if rc == 0 and "connected" in msg.lower():
+            self.q.put(("log",
+                        "网络 ADB 已连接：%s（%s）。确认投屏/终端正常后即可拔掉 USB 线。"
+                        % (ip, iface_used), "ok"))
+        else:
+            self.q.put(("log",
+                        "连接 %s:5555 失败：%s。请检查：①电脑与主板是否同一网段；"
+                        "②Windows 防火墙是否放行 adb；③主板是否开启网络调试。"
+                        % (ip, msg), "err"))
+        self.refresh_devices()
+
+    def open_dev_settings(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        threading.Thread(target=lambda: run_cmd(
+            [self.adb_path, "-s", serial, "shell", "am", "start", "-a",
+             "android.settings.APPLICATION_DEVELOPMENT_SETTINGS"], timeout=10),
+            daemon=True).start()
+        self.log("已在主板上打开“开发者选项”设置页。")
+
+    def open_pair_window(self):
+        ip = self.ip_var.get().strip()
+        if not ip:
+            ser = self.current_serial() or ""
+            m = re.match(r"(\d+\.\d+\.\d+\.\d+)", ser)
+            if m:
+                ip = m.group(1)
+        win = getattr(self, "_pair_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.lift()
+                    win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        self._pair_win = PairWindow(self, self.adb_path, ip)
+
+    def open_app_manager(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接并选择设备。")
+            return
+        win = getattr(self, "_appmgr_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    if getattr(win, "serial", None) == serial:
+                        win.lift()
+                        win.focus_force()
+                        return
+                    win.destroy()
+            except tk.TclError:
+                pass
+        self._appmgr_win = AppManagerWindow(self, self.adb_path, serial)
+
+    # ---------------- Shell 终端 ----------------
+    def toggle_shell(self):
+        if self.shell and self.shell.alive:
+            # 用户主动断开：取消自动重连
+            self.shell_wanted = False
+            self._cancel_reconnect()
+            self.close_shell()
+            self.btn_shell.configure(text="连接终端")
+            self.log("终端已断开（不会自动重连）。", "dim")
+        else:
+            self.shell_wanted = True
+            self.connect_shell()
+
+    def reconnect_shell(self):
+        """Ctrl+C 退出、断线或手动重连：先清理旧会话再立即连接。"""
+        serial = self.current_serial()
+        if not serial:
+            self.log("没有可用设备，无法重连终端（请先连接设备）。", "warn")
+            return
+        self.shell_wanted = True
+        self._cancel_reconnect()
+        self.close_shell()
+        self.connect_shell()
+
+    def connect_shell(self, auto=False):
+        serial = self.current_serial()
+        if not serial:
+            if not auto:
+                self.log("没有可用设备，无法连接终端。", "warn")
+            return
+        self._cancel_reconnect()
+        self.close_shell()
+        self.shell = ShellSession(self.adb_path, serial, self.q)
+        self.btn_shell.configure(text="断开终端")
+        self.shell_retry = 0
+        if auto:
+            self.log("终端已自动恢复连接：%s" % serial, "ok")
+        else:
+            self.log("ADB Shell 已连接：%s（输入 help 查看可用命令）" % serial, "ok")
+        self.cmd_entry.focus_set()
+
+    def close_shell(self):
+        if self.shell:
+            self.shell.close()
+            self.shell = None
+        self.btn_shell.configure(text="连接终端")
+
+    def _cancel_reconnect(self):
+        if self.shell_reconnect_timer is not None:
+            try:
+                self.after_cancel(self.shell_reconnect_timer)
+            except Exception:
+                pass
+            self.shell_reconnect_timer = None
+
+    def _schedule_reconnect(self):
+        """投屏启动、adb 服务重启或通道切换导致 shell 意外退出时，自动重连。"""
+        if not self.shell_wanted or self.shell_reconnect_timer is not None:
+            return
+        if self.shell_retry >= 15:
+            self.log("终端多次自动重连失败，请检查 USB/网络后点输入框旁的“🔄 重连终端”。", "err")
+            self.shell_retry = 0
+            return
+        self.shell_retry += 1
+        delay = min(1200 * self.shell_retry, 5000)
+        self.shell_reconnect_timer = self.after(delay, self._auto_reconnect)
+
+    def _auto_reconnect(self):
+        self.shell_reconnect_timer = None
+        if not self.shell_wanted:
+            return
+        serial = self.current_serial()
+        online = any(d["serial"] == serial and d["state"] == "device" for d in self.devices)
+        if not serial or not online:
+            # 设备尚未恢复，继续等待重试
+            self._schedule_reconnect()
+            return
+        self.connect_shell(auto=True)
+
+    def _set_input(self, text):
+        self.cmd_entry.delete("1.0", "end")
+        if text:
+            self.cmd_entry.insert("1.0", text)
+        self.cmd_entry.mark_set("insert", "end-1c")
+        self.cmd_entry.see("insert")
+
+    def send_command(self):
+        cmd = self.cmd_entry.get("1.0", "end-1c")
+        if not cmd.strip():
+            return
+        cmd = cmd.strip()
+        self._set_input("")
+        self.cmd_history.append(cmd)
+        self.hist_index = len(self.cmd_history)
+        self.execute_command(cmd)
+
+    def execute_command(self, cmd, echo=True):
+        """向当前设备发送一条 shell 命令；交互式 shell 优先，否则一次性执行。"""
+        if echo:
+            self._append_text("$ %s\n" % cmd, "cmd")
+        if self.shell and self.shell.alive:
+            if not self.shell.send(cmd + "\n"):
+                # 连接已断：自动重连，但不自动重发命令（避免 reboot 等命令重复执行）
+                self.log("终端连接已断开，正在自动重连；请重连后重新输入该命令。", "warn")
+                self.shell_wanted = True
+                self._schedule_reconnect()
+        else:
+            # 没有交互式 shell 时，用一次性命令执行
+            serial = self.current_serial()
+            if not serial:
+                self.log("请先连接设备。", "err")
+                return
+            threading.Thread(target=self._one_shot_shell, args=(serial, cmd), daemon=True).start()
+
+    def _one_shot_shell(self, serial, cmd):
+        rc, out, err = run_cmd([self.adb_path, "-s", serial, "shell", cmd], timeout=60)
+        if out:
+            self.q.put(("out", out))
+        if err:
+            self.q.put(("out", err))
+
+    def send_interrupt(self):
+        if self.shell and self.shell.alive:
+            self.shell.interrupt()
+            self._append_text("^C\n", "warn")
+            # 若 Ctrl+C 导致整个 shell 退出，shell_exit 会自动重连；
+            # 这里仅提示可手动重连，不重复刷屏。
+        else:
+            self.log("终端未连接，正在重新连接…", "warn")
+            self.reconnect_shell()
+
+    def history_up(self, event=None):
+        if not self.cmd_history:
+            return
+        self.hist_index = max(0, self.hist_index - 1)
+        self._set_input(self.cmd_history[self.hist_index])
+        return "break"
+
+    def history_down(self, event=None):
+        if not self.cmd_history:
+            return
+        self.hist_index = min(len(self.cmd_history), self.hist_index + 1)
+        if self.hist_index == len(self.cmd_history):
+            self._set_input("")
+        else:
+            self._set_input(self.cmd_history[self.hist_index])
+        return "break"
+
+    # ---------------- 快捷操作 ----------------
+    def quick_action(self, key):
+        if key == "toolbox":
+            self.open_toolbox()
+            return
+        serial = self.current_serial()
+        if key == "shot":
+            self.do_screenshot()
+            return
+        if key == "apk":
+            self.do_install_apk()
+            return
+        if key == "push":
+            self.do_push()
+            return
+        if key == "pull":
+            self.do_pull()
+            return
+        if not serial:
+            messagebox.showwarning("提示", "请先连接并选择设备。")
+            return
+
+        cmd_map = {
+            "info": "getprop ro.product.model; getprop ro.build.version.release; "
+                    "getprop ro.product.cpu.abi; getprop ro.serialno; getprop ro.build.display.id",
+            "netinfo": "ip addr show wlan0; ip addr show eth0; ip route",
+            "logcat": "logcat -v time",
+            "logcat_clear": "logcat -c && echo 日志缓冲区已清空",
+            "wake": "input keyevent 224",
+            "sleep": "input keyevent 223",
+            "stayon": "svc power stayon true && echo 已设置充电时保持常亮",
+            "stayoff": "svc power stayon false && echo 已取消常亮",
+            "reboot": "reboot",
+            "recovery": "reboot recovery",
+        }
+        cmd = cmd_map.get(key)
+        if cmd:
+            self._set_input(cmd)
+            self.send_command()
+
+    def peri_action(self, key):
+        """外设 / 网络 / 摄像头 一键查询与相机调用。"""
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接并选择设备。")
+            return
+
+        usb_cmd = (
+            'echo "===== USB 设备 / 集线器 ====="; '
+            'for d in /sys/bus/usb/devices/*; do '
+            '[ -f "$d/idVendor" ] || continue; '
+            'vid=$(cat "$d/idVendor" 2>/dev/null); pid=$(cat "$d/idProduct" 2>/dev/null); '
+            'name=$(cat "$d/product" 2>/dev/null); cls=$(cat "$d/bDeviceClass" 2>/dev/null); '
+            'child=$(cat "$d/maxchild" 2>/dev/null); typ="USB设备"; '
+            '[ "$cls" = "09" ] && typ="集线器HUB"; '
+            'echo "$(basename "$d") [$typ] VID:PID=$vid:$pid 下行端口=$child 名称=$name"; '
+            'done'
+        )
+        storage_cmd = (
+            'echo "===== 块设备(U盘/SD/硬盘) ====="; cat /proc/partitions | grep -E "sd[a-z]|mmcblk[0-9]"; '
+            'echo "===== 存储卷状态(sm) ====="; sm list-volumes all 2>/dev/null; '
+            'echo "===== 可移动挂载(vfat/exfat/ntfs) ====="; mount | grep -iE "vfat|exfat|ntfs|udisk|usb|media_rw"; '
+            'echo "===== 挂载目录 ====="; ls -l /storage 2>/dev/null; '
+            'ls -l /mnt/media_rw 2>/dev/null; ls -l /mnt/usb_storage 2>/dev/null; '
+            'echo "提示：若没有 public 卷、没有 sd 块设备、/mnt/media_rw 为空，说明当前未插入U盘或未被识别；插入后重新点本按钮。"'
+        )
+        serial_cmd = (
+            'echo "===== USB串口节点 ====="; ls -l /dev/ttyUSB* /dev/ttyACM* 2>/dev/null; '
+            'echo "说明：COM2/COM3 是 Windows 给USB串口分配的编号；安卓主板上对应 /dev/ttyUSB0、/dev/ttyACM0。" '
+            'echo "当前无输出 = 没有USB转串口设备，或驱动未绑定到 ttyUSB/ttyACM。"'
+        )
+        net_cmd = (
+            'echo "===== 网络接口 ====="; ip -4 addr show | grep -E "inet |^[0-9]+:"; '
+            'echo "===== 路由 ====="; ip route; '
+            'echo "===== DNS ====="; echo "dns1=$(getprop net.dns1) dns2=$(getprop net.dns2)"'
+        )
+        wifi_cmd = (
+            'echo "===== WiFi ====="; dumpsys wifi 2>/dev/null | grep -E "mWifiInfo" | head -2; '
+            'echo "===== 以太网 ====="; dumpsys ethernet 2>/dev/null | grep -iE "iface:|ipAddress|state" | head -8'
+        )
+        cam_info_cmd = (
+            'echo "===== 摄像头(前/后) ====="; dumpsys media.camera 2>/dev/null | '
+            'grep -E "Facing|Camera [0-9]+|Device version" | head -30; '
+            'echo "===== 视频节点 /dev/videoN ====="; ls -l /dev/video* 2>/dev/null; '
+            'echo "说明：Facing Front=前置、Back=后置；/dev/videoN 是视频设备节点(含ISP/编解码)，数量不等于摄像头个数。"; '
+            'echo "===== 相机应用 ====="; pm list packages | grep -iE "camera"'
+        )
+        cmds = {
+            "usb": usb_cmd,
+            "storage": storage_cmd,
+            "serial": serial_cmd,
+            "net": net_cmd,
+            "wifi": wifi_cmd,
+            "camera_info": cam_info_cmd,
+            "cam_photo": "am start -a android.media.action.STILL_IMAGE_CAMERA",
+            "cam_video": "am start -a android.media.action.VIDEO_CAMERA",
+            "cam_shutter": "input keyevent 27",
+            "cam_record": "input keyevent 27",
+            "all": 'echo "########## 一键全面体检 ##########"; ' + usb_cmd + "; "
+                   + storage_cmd + "; " + net_cmd + "; " + cam_info_cmd,
+        }
+
+        # 文件管理器 / 相机控制台 / WiFi / U盘 走专用方法
+        if key == "files":
+            self.open_file_manager()
+            return
+        if key == "camera_window":
+            self.open_camera_window()
+            return
+        if key == "wifi":
+            self.show_wifi_detail()
+            return
+        if key == "storage":
+            self.show_storage_detail()
+            return
+
+        # 相机控制类
+        if key == "cam_photo":
+            self.log("已打开拍照界面，可点【拍照】或在投屏窗口点快门。", "ok")
+        elif key == "cam_video":
+            self.log("已打开录像界面，点【录像 开始/停止】控制录制。", "ok")
+        elif key == "cam_shutter":
+            self.log("已发送快门键；若没反应，可在投屏窗口直接点屏幕快门（部分定制相机不响应按键）。", "dim")
+        elif key == "cam_record":
+            self.log("已发送录像快门键（开始/停止为同一个键）；若没反应请在投屏窗口点录制按钮。", "dim")
+        elif key == "cam_switch":
+            self.cam_facing = 1 - self.cam_facing
+            facing = self.cam_facing
+            label = "前置" if facing == 1 else "后置"
+            self.log("切换到%s摄像头（重新打开相机）…" % label, "ok")
+            self.execute_command(
+                "am start -a android.media.action.STILL_IMAGE_CAMERA "
+                "--ei android.intent.extras.CAMERA_FACING %d" % facing)
+            return
+        elif key == "cam_pull":
+            self.open_camera_window()
+            return
+
+        self.execute_command(cmds[key])
+
+    def open_file_manager(self, start_path="/"):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        FileManager(self, self.adb_path, serial, start_path=start_path)
+
+    def open_toolbox(self):
+        ToolboxWindow(self)
+
+    def open_serial_terminal(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        SerialWindow(self, self.adb_path, serial)
+
+    def open_camera_window(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        win = getattr(self, "_cam_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    if getattr(win, "serial", None) == serial:
+                        win.lift()
+                        win.focus_force()
+                        return
+                    win.destroy()
+            except tk.TclError:
+                pass
+        self._cam_win = CameraWindow(self, self.adb_path, serial)
+
+    # ---------------- WiFi 详情 + 密码 ----------------
+    def show_wifi_detail(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        self.log("正在读取 WiFi 信息与已保存密码…", "dim")
+        threading.Thread(target=self._wifi_worker, args=(serial,), daemon=True).start()
+
+    def _wifi_shell(self, serial, cmd, timeout=20):
+        return run_cmd([self.adb_path, "-s", serial, "shell", cmd], timeout=timeout)
+
+    @staticmethod
+    def _rssi_quality(r):
+        if r >= -50:
+            return "极好"
+        if r >= -60:
+            return "良好"
+        if r >= -70:
+            return "一般"
+        return "较弱"
+
+    @staticmethod
+    def _parse_wifi_config(xml):
+        result = []
+        if not xml:
+            return result
+        try:
+            root = ET.fromstring(xml)
+        except Exception:
+            for block in re.findall(r"<Network>.*?</Network>", xml, re.S):
+                def grab(name):
+                    m = re.search(r'name="%s"[^>]*>(.*?)</string>' % name, block, re.S)
+                    return m.group(1).replace("&quot;", "").strip('"') if m else ""
+                s, p, k = grab("SSID"), grab("PreSharedKey"), grab("ConfigKey")
+                if s:
+                    result.append((s, p, k))
+            return result
+        for net in root.iter("Network"):
+            ssid = pwd = key = ""
+            for el in net.iter("string"):
+                name = el.get("name")
+                val = (el.text or "").replace("&quot;", "").strip('"')
+                if name == "SSID":
+                    ssid = val
+                elif name == "PreSharedKey":
+                    pwd = val
+                elif name == "ConfigKey":
+                    key = val
+            if ssid:
+                result.append((ssid, pwd, key))
+        return result
+
+    def _wifi_worker(self, serial):
+        def emit(text, tag="ok"):
+            self.q.put(("log", text, tag))
+        try:
+            _, uid, _ = self._wifi_shell(serial, "id -u")
+            is_root = (uid or "").strip() == "0"
+            _, wifi, _ = self._wifi_shell(serial, "dumpsys wifi | grep 'mWifiInfo' | head -1")
+            _, net, _ = self._wifi_shell(
+                serial,
+                "ip -4 addr show wlan0 2>/dev/null | grep inet; "
+                "ip route 2>/dev/null | grep default; "
+                "echo DNS1=$(getprop net.dns1); echo DNS2=$(getprop net.dns2)")
+
+            cfg_paths = [
+                "/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml",
+                "/data/misc/wifi/WifiConfigStore.xml",
+            ]
+            cfg = ""
+            if is_root:
+                for p in cfg_paths:
+                    _, c, _ = self._wifi_shell(serial, "cat %s 2>/dev/null" % p)
+                    if "WifiConfigStoreData" in (c or ""):
+                        cfg = c
+                        break
+            else:
+                emit("读取 WiFi 密码需要 root。正在尝试 adb root（网络 ADB 可能短暂断开并自动重连）…", "warn")
+                run_cmd([self.adb_path, "-s", serial, "root"], timeout=15)
+                for _ in range(20):
+                    time.sleep(1)
+                    _, uid, _ = self._wifi_shell(serial, "id -u")
+                    if (uid or "").strip() == "0":
+                        is_root = True
+                        break
+                if is_root:
+                    for p in cfg_paths:
+                        _, c, _ = self._wifi_shell(serial, "cat %s 2>/dev/null" % p)
+                        if "WifiConfigStoreData" in (c or ""):
+                            cfg = c
+                            break
+
+            out = ["===== 当前 WiFi 连接 ====="]
+            info = (wifi or "").strip()
+            if info:
+                def g(pat):
+                    m = re.search(pat, info)
+                    return m.group(1).strip() if m else ""
+                ssid = g(r"SSID:\s*([^,]+)")
+                bssid = g(r"BSSID:\s*([0-9a-fA-F:]+)")
+                mac = g(r"MAC:\s*([0-9a-fA-F:]+)")
+                rssi = g(r"RSSI:\s*(-?\d+)")
+                link = g(r"Link speed:\s*([^,]+)")
+                freq = g(r"Frequency:\s*([^,]+)")
+                out.append("SSID：%s" % ssid)
+                out.append("BSSID：%s    本机MAC：%s" % (bssid, mac))
+                if rssi:
+                    out.append("信号强度：%s dBm（%s）" % (rssi, self._rssi_quality(int(rssi))))
+                if link:
+                    out.append("连接速率：%s" % link)
+                if freq:
+                    band = "5GHz" if freq.startswith("5") else ("2.4GHz" if freq.startswith("2") else freq)
+                    out.append("频段：%s（%s）" % (freq, band))
+            else:
+                out.append("未连接 WiFi（或 WiFi 未开启）。")
+            out.append("")
+            out.append("===== IP / 网关 / DNS =====")
+            out.append((net or "").strip() or "无")
+            out.append("")
+            out.append("===== 已保存 WiFi 与密码 =====")
+            nets = self._parse_wifi_config(cfg)
+            if nets:
+                for ssid, pwd, sec in nets:
+                    out.append("SSID：%s    密码：%s    类型：%s"
+                               % (ssid, pwd or "（无/未保存）", sec or "WPA/WPA2"))
+            elif not is_root:
+                out.append("未获取到密码：需要 root 权限。可在“串口调试终端”点“获取root”后重试。")
+            else:
+                out.append("配置中没有已保存网络，或该 ROM 对密码做了加密。")
+            emit("\n".join(out), "ok")
+        except Exception as e:
+            emit("读取 WiFi 信息失败：%s" % e, "err")
+
+    # ---------------- U 盘 / 移动存储 ----------------
+    def show_storage_detail(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        self.log("正在检测 U 盘 / 移动存储…", "dim")
+        threading.Thread(target=self._storage_worker, args=(serial,), daemon=True).start()
+
+    def _storage_worker(self, serial):
+        def emit(text, tag="ok"):
+            self.q.put(("log", text, tag))
+
+        def sh(cmd, timeout=20):
+            return run_cmd([self.adb_path, "-s", serial, "shell", cmd], timeout=timeout)
+
+        try:
+            _, part, _ = sh("cat /proc/partitions | grep -E 'sd[a-z]|nvme' || true")
+            _, vol, _ = sh("sm list-volumes all 2>/dev/null")
+            _, mnt, _ = sh("mount | grep -iE 'vfat|exfat|ntfs|media_rw|usb_storage|udisk' || true")
+            _, rw, _ = sh("ls -la /mnt/media_rw 2>/dev/null; echo ---; ls -la /storage 2>/dev/null")
+
+            has_sd = bool(re.search(r"\bsd[a-z]\d*", part or ""))
+            public_lines = [l for l in (vol or "").splitlines() if "public" in l.lower()]
+            mounted_media = [l for l in (mnt or "").splitlines() if l.strip()]
+
+            out = ["===== 块设备（U盘/移动硬盘） =====",
+                   (part or "").strip() or "无 sd*/nvme 块设备（未识别到 U 盘）",
+                   "", "===== 存储卷状态 (sm) =====",
+                   (vol or "").strip() or "无",
+                   "", "===== 已挂载的可移动文件系统 =====",
+                   "\n".join(mounted_media) if mounted_media else "无 vfat/exfat/ntfs 挂载",
+                   "", "===== 挂载目录 /mnt/media_rw 与 /storage =====",
+                   (rw or "").strip()]
+
+            # 尝试挂载未挂载的 public 卷（root）
+            for line in public_lines:
+                m = re.search(r"(public:\d+)", line)
+                if m and "mounted" not in line.lower():
+                    vid = m.group(1)
+                    emit("发现未挂载的公共卷 %s，尝试挂载…" % vid, "warn")
+                    rc, o, e = sh("sm mount %s 2>&1" % vid)
+                    detail = (o + e).strip()
+                    out.append("挂载 %s：%s" % (vid, detail or ("成功" if rc == 0 else "失败")))
+
+            if not has_sd and not public_lines and not mounted_media:
+                out += ["",
+                        "【结论】当前没有检测到 U 盘/移动硬盘。请：",
+                        "1) 确认 U 盘已插好、USB 口供电正常（必要时用带供电的 HUB）；",
+                        "2) 格式化为 FAT32/exFAT（NTFS 部分主板不支持写入）；",
+                        "3) 插入后等 2~3 秒再点本按钮。",
+                        "若已插入仍无，多为 USB OTG/供电/线材或驱动问题。"]
+            emit("\n".join(out), "ok")
+        except Exception as e:
+            emit("检测存储失败：%s" % e, "err")
+
+    def do_screenshot(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        out_dir = self.cfg.get("screenshot_dir") or SHOT_DIR_DEFAULT
+        os.makedirs(out_dir, exist_ok=True)
+        fname = "截图_%s.png" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(out_dir, fname)
+        self.log("正在截图…")
+        threading.Thread(target=self._shot_worker, args=(serial, path), daemon=True).start()
+
+    def _shot_worker(self, serial, path):
+        rc, data, err = run_cmd(
+            [self.adb_path, "-s", serial, "exec-out", "screencap", "-p"],
+            timeout=30, binary=True)
+        if rc == 0 and isinstance(data, bytes) and data.startswith(b"\x89PNG"):
+            with open(path, "wb") as f:
+                f.write(data)
+            self.q.put(("log", "截图已保存：%s" % path, "ok"))
+            self.q.put(("open_file", path))
+        else:
+            self.q.put(("log", "截图失败：%s" % (err or "未知错误"), "err"))
+
+    def do_install_apk(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        path = filedialog.askopenfilename(title="选择 APK 安装包",
+                                          filetypes=[("Android 安装包", "*.apk"), ("所有文件", "*.*")])
+        if not path:
+            return
+        self.log("正在安装：%s（覆盖安装，保留数据）" % os.path.basename(path))
+        threading.Thread(target=self._install_worker, args=(serial, path), daemon=True).start()
+
+    def _install_worker(self, serial, path):
+        rc, out, err = run_cmd(
+            [self.adb_path, "-s", serial, "install", "-r", path], timeout=180)
+        text = (out + "\n" + err).strip()
+        if "Success" in text:
+            self.q.put(("log", "APK 安装成功。", "ok"))
+        else:
+            self.q.put(("log", "安装结果：%s" % text, "warn"))
+
+    def do_push(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接设备。")
+            return
+        choice = messagebox.askyesnocancel(
+            "推送内容",
+            "“是”：选择一个或多个文件（如 APK）\n"
+            "“否”：选择整个文件夹\n"
+            "“取消”：放弃")
+        if choice is None:
+            return
+        if choice:
+            locals_ = list(filedialog.askopenfilenames(
+                title="选择要推送的文件（可多选，如 APK）"))
+        else:
+            folder = filedialog.askdirectory(title="选择要推送的文件夹")
+            locals_ = [folder] if folder else []
+        if not locals_:
+            return
+        picker = RemoteDirPicker(self, self.adb_path, serial,
+                                 start="/sdcard/Download",
+                                 title="选择推送目标目录")
+        self.wait_window(picker)
+        remote = picker.result
+        if not remote:
+            return
+        dest = remote.rstrip("/") + "/"
+        self.log("正在推送 %d 项到 %s …" % (len(locals_), dest))
+        threading.Thread(target=self._push_multi_worker,
+                         args=(serial, locals_, dest), daemon=True).start()
+
+    def _push_multi_worker(self, serial, locals_, dest):
+        ok = 0
+        failed = []
+        for local in locals_:
+            name = os.path.basename(local.rstrip("/\\"))
+            rc, out, err = run_cmd(
+                [self.adb_path, "-s", serial, "push", local, dest], timeout=1800)
+            if rc == 0:
+                ok += 1
+            else:
+                failed.append(name)
+        if not failed:
+            self.q.put(("log", "推送完成：%d 项 → %s" % (ok, dest), "ok"))
+        else:
+            self.q.put(("log", "推送完成 %d/%d，失败：%s"
+                        % (ok, len(locals_), "、".join(failed[:5])), "err"))
+
+    def do_pull(self):
+        # 打开可视化文件管理器，在里面浏览、勾选后拉取
+        self.open_file_manager()
+
+    # ---------------- 投屏 ----------------
+    def toggle_scrcpy(self):
+        if self.scrcpy_proc and self.scrcpy_proc.poll() is None:
+            self._stop_scrcpy()
+        else:
+            self._start_scrcpy()
+
+    def _start_scrcpy(self):
+        serial = self.current_serial()
+        if not serial:
+            messagebox.showwarning("提示", "请先连接并选择设备。")
+            return
+        if not self.scrcpy_path or not os.path.isfile(self.scrcpy_path):
+            messagebox.showerror("缺少 scrcpy", "未找到内置投屏组件 scrcpy.exe，安装包可能不完整。")
+            return
+
+        self._save_ui_cfg()
+        args = [self.scrcpy_path, "-s", serial]
+        if self.v_stay.get():
+            args.append("--stay-awake")
+        if self.v_off.get():
+            args.append("--turn-screen-off")
+        if self.v_full.get():
+            args.append("--fullscreen")
+        if self.v_top.get():
+            args.append("--always-on-top")
+        size = self.size_var.get()
+        if size and size != "原始":
+            args += ["--max-size", size]
+        bitrate = self.bitrate_var.get().strip()
+        if bitrate:
+            args += ["--video-bit-rate", "%sM" % bitrate]
+        title = self.title_var.get().strip()
+        if title:
+            args += ["--window-title", title]
+        extra = self.extra_var.get().strip()
+        if extra:
+            args += extra.split()
+
+        # 默认不写投屏日志；仅在“启用运行日志”时落盘，便于客户按需排查
+        log_path = ""
+        if self.cfg.get("enable_log_file"):
+            d = ensure_log_dir()
+            if d:
+                log_path = os.path.join(
+                    d, "scrcpy_%s.log" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+        try:
+            self.scrcpy_log = open(log_path, "wb") if log_path else None
+            env = dict(os.environ)
+            if self.adb_path:
+                adb_dir = os.path.dirname(self.adb_path)
+                # 让 scrcpy 使用与终端完全相同的 adb，避免版本不一致重启服务踢断 shell
+                env["ADB"] = self.adb_path
+                env["PATH"] = adb_dir + os.pathsep + env.get("PATH", "")
+            self.scrcpy_proc = subprocess.Popen(
+                args,
+                stdout=self.scrcpy_log if self.scrcpy_log else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+                creationflags=NO_WINDOW, env=env)
+        except Exception as e:
+            if self.scrcpy_log:
+                try:
+                    self.scrcpy_log.close()
+                except Exception:
+                    pass
+                self.scrcpy_log = None
+            self.log("启动投屏失败：%s" % e, "err")
+            return
+
+        self.btn_cast.configure(text="■ 停止投屏")
+        if log_path:
+            self.status_var.set("投屏中…（日志：%s）" % os.path.basename(log_path))
+            self.log("投屏已启动：%s（日志 %s）。终端可同时使用；若键盘输入进了投屏画面，"
+                     "请用鼠标点一下下方终端输入框。" % (serial, log_path), "ok")
+        else:
+            self.status_var.set("投屏中…")
+            self.log("投屏已启动：%s。终端可同时使用；若键盘输入进了投屏画面，"
+                     "请用鼠标点一下下方终端输入框。" % serial, "ok")
+        # 投屏启动后若终端原本连着，保持其连接；不做任何关闭操作
+        self.after(800, self._check_scrcpy)
+
+    def _check_scrcpy(self):
+        if self.scrcpy_proc is None:
+            return
+        rc = self.scrcpy_proc.poll()
+        if rc is None:
+            self.after(800, self._check_scrcpy)
+        else:
+            self.btn_cast.configure(text="▶ 一键投屏")
+            self.status_var.set("投屏已结束（退出码 %s）" % rc)
+            if rc != 0:
+                if self.scrcpy_log:
+                    self.log("投屏进程退出，退出码 %s，可查看日志：%s" %
+                             (rc, self.scrcpy_log.name), "warn")
+                else:
+                    self.log("投屏进程退出，退出码 %s。如需排查，请先在"
+                             "「设置 → 运行设置」勾选“启用运行日志”后重新投屏。" % rc, "warn")
+            if self.scrcpy_log:
+                try:
+                    self.scrcpy_log.close()
+                except Exception:
+                    pass
+            self.scrcpy_log = None
+            self.scrcpy_proc = None
+
+    def _stop_scrcpy(self):
+        if not self.scrcpy_proc:
+            return
+        try:
+            self.scrcpy_proc.terminate()
+            try:
+                self.scrcpy_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.scrcpy_proc.kill()
+        except Exception:
+            pass
+        self.btn_cast.configure(text="▶ 一键投屏")
+        self.log("投屏已停止。", "dim")
+
+    # ---------------- 队列与自动刷新 ----------------
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, data, *rest = self.q.get_nowait()
+                if kind == "out":
+                    self._append_shell_output(data)
+                elif kind == "log":
+                    tag = rest[0] if rest else "dim"
+                    self.log(data, tag)
+                elif kind == "devices":
+                    self.update_devices(data)
+                elif kind == "shell_exit":
+                    was_active = self.shell is not None
+                    if self.shell:
+                        self.shell.alive = False
+                        self.shell = None
+                    self.btn_shell.configure(text="连接终端")
+                    if was_active and self.shell_wanted:
+                        # 投屏/adb 重启/通道切换等导致的意外断开：自动重连
+                        self.log("终端连接中断（可能是投屏启动或 adb 服务重启），正在自动重连…", "warn")
+                        self._schedule_reconnect()
+                    elif was_active:
+                        self.log("Shell 连接已断开。", "dim")
+                elif kind == "set_ip":
+                    self.ip_var.set(data)
+                elif kind == "open_file":
+                    try:
+                        os.startfile(data)
+                    except Exception:
+                        pass
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_queue)
+
+    def _auto_refresh(self):
+        if self.auto_var.get() and self.adb_path:
+            self.refresh_devices(auto=True)
+        self.auto_timer = self.after(4000, self._auto_refresh)
+
+    def on_close(self):
+        try:
+            self._save_ui_cfg()
+            self.shell_wanted = False
+            self._cancel_reconnect()
+            self.close_shell()
+            self._stop_scrcpy()
+        finally:
+            self._close_op_log()
+            self.destroy()
+
+
+def main():
+    app = App()
+    app.protocol("WM_DELETE_WINDOW", app.on_close)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
