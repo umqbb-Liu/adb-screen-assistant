@@ -5882,10 +5882,24 @@ class NetCamWindow(tk.Toplevel):
             pass
 
     def _feat_track(self, logbox):
-        # 只读：通过主板涂鸦 App 功能面板的图标高亮颜色判断追踪开关状态，
-        # 不点击“移动追踪”本身，避免误切换；不做 PC 视觉跟随。
-        self._feat_append(logbox,
-                          "正在读取主板涂鸦 App 的“移动追踪”状态（只读，不会切换开关）…")
+        # 正式场景：摄像头是独立网络设备，标准 ONVIF/RTSP 没有追踪开关与状态接口。
+        # ADB 仅为开发期临时连接安卓主板做抓包/逆向的调试手段，不是产品运行依赖；
+        # 仅当恰好检测到 ADB 主板在线时，才额外用截图识别其官方 App 的当前状态。
+        self._feat_append(
+            logbox,
+            "自动追踪属厂商私有智能功能，标准 ONVIF/RTSP 没有统一的开关或状态接口"
+            "（本机 Analytics 读写均被拒）。正式使用请在摄像头官方 App 中设置，"
+            "或在“控制协议”选择海康/大华后尝试对应智能接口。")
+        adb, ser = self._adb_for_talk()
+        if not adb or not os.path.isfile(adb) or not ser:
+            self._feat_append(
+                logbox,
+                "未检测到临时连接的安卓主板（ADB），已跳过 App 状态读取。"
+                "该读取仅用于开发调试，正常网络摄像头使用无需连接主板。")
+            return
+        self._feat_append(
+            logbox,
+            "检测到临时调试主板，正在读取其官方 App 内的追踪状态（只读，不会切换）…")
         threading.Thread(target=self._track_read_worker,
                          args=(logbox,), daemon=True).start()
 
@@ -5967,9 +5981,8 @@ class NetCamWindow(tk.Toplevel):
         if not adb or not os.path.isfile(adb) or not ser:
             self._feat_append_async(
                 logbox,
-                "未检测到已连接的安卓主板（ADB），无法读取涂鸦 App 内的追踪状态。"
-                "请先在主界面连接主板，并在涂鸦 App 打开该摄像头预览。"
-                "标准 ONVIF 也没有统一的追踪开关可读（本机 Analytics 写接口未开放）。")
+                "ADB 主板已断开，跳过 App 状态读取。该方式仅用于开发调试，"
+                "正式网络摄像头无需连接安卓主板。")
             return
         try:
             _rc, focus, _e = self._adb_shell(
@@ -7260,7 +7273,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.8.1" % APP_NAME)
+        self.title("%s  v1.8.2" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _ico = resource_path(os.path.join("assets", "财神.ico"))
@@ -8027,7 +8040,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.8.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.8.2", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
