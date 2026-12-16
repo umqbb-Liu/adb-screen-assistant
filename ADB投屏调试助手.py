@@ -335,6 +335,7 @@ DEFAULT_CONFIG = {
     "netcam_history": [],
     "netcam_save_dir": "",
     "netcam_transport": "自动识别",
+    "netcam_devices": [],
 }
 
 
@@ -3208,6 +3209,22 @@ class NetCamWindow(tk.Toplevel):
 
         cfg = getattr(self.app, "cfg", {}) or {}
         self.history = [u for u in (cfg.get("netcam_history") or []) if u]
+        # 摄像头通道列表（类似录像机通道）：名称/地址/账号/独立录像目录/ONVIF/IP
+        self.devices = []
+        for d in (cfg.get("netcam_devices") or []):
+            if isinstance(d, dict) and d.get("url"):
+                self.devices.append({
+                    "name": str(d.get("name") or "").strip(),
+                    "url": str(d.get("url") or "").strip(),
+                    "user": str(d.get("user") or ""),
+                    "pwd": str(d.get("pwd") or ""),
+                    "dir": str(d.get("dir") or "").strip(),
+                    "onvif": str(d.get("onvif") or "").strip(),
+                    "ip": str(d.get("ip") or "").strip(),
+                })
+        self._cur_dev_idx = -1
+        self._cur_dev_name = ""
+        self._loaded_url = ""
         self.save_dir = cfg.get("netcam_save_dir") or os.path.join(
             SHOT_DIR_DEFAULT, "网络摄像头")
         try:
@@ -3225,6 +3242,22 @@ class NetCamWindow(tk.Toplevel):
     def _build_ui(self):
         top = ttk.LabelFrame(self, text="流地址（RTSP / HTTP）", padding=(10, 8))
         top.pack(fill="x", padx=10, pady=(10, 6))
+
+        r0 = ttk.Frame(top)
+        r0.pack(fill="x", pady=(0, 6))
+        ttk.Label(r0, text="我的摄像头").pack(side="left")
+        self.dev_var = tk.StringVar()
+        self.dev_cb = ttk.Combobox(r0, textvariable=self.dev_var, values=[],
+                                   width=30, state="readonly")
+        self.dev_cb.pack(side="left", padx=(4, 6))
+        self.dev_cb.bind("<<ComboboxSelected>>", lambda e: self._on_device_pick())
+        ttk.Button(r0, text="连接", command=self.connect_selected_device).pack(side="left")
+        ttk.Button(r0, text="保存当前", command=self.save_current_device).pack(
+            side="left", padx=4)
+        ttk.Button(r0, text="管理…", command=self.open_device_manager).pack(side="left")
+        ttk.Button(r0, text="删除", command=self.delete_selected_device).pack(
+            side="left", padx=4)
+        self._refresh_dev_cb()
 
         r1 = ttk.Frame(top)
         r1.pack(fill="x")
@@ -3325,11 +3358,12 @@ class NetCamWindow(tk.Toplevel):
         self.btn_zout = mkbtn(bottom, "缩小", self.zoom_out)
         self.btn_fit = mkbtn(bottom, "适应", self.zoom_fit)
         self.btn_ptz = mkbtn(bottom, "🎥 云台", self.toggle_ptz_panel)
-        self.btn_img = mkbtn(bottom, "🌙 图像", self.toggle_img_panel)
+        self.btn_night = mkbtn(bottom, "🌙 夜视", self.toggle_night_panel)
+        self.btn_flicker = mkbtn(bottom, "⚡ 闪烁", self.toggle_flicker_panel)
         self.btn_feat = mkbtn(bottom, "🛠 更多", self.toggle_feat_panel)
         for b in (self.btn_shot, self.btn_rec, self.btn_rot, self.btn_zin,
-                  self.btn_zout, self.btn_fit, self.btn_ptz, self.btn_img,
-                  self.btn_feat):
+                  self.btn_zout, self.btn_fit, self.btn_ptz, self.btn_night,
+                  self.btn_flicker, self.btn_feat):
             b.pack(side="left", padx=3)
             b.configure(state="disabled")
 
@@ -3376,11 +3410,11 @@ class NetCamWindow(tk.Toplevel):
         ttk.Scale(sf, from_=0.1, to=1.0, variable=self._ptz_speed_var,
                   length=130).pack(side="left", padx=6)
 
-        # ---- 图像悬浮面板（左下角，默认隐藏）----
-        self.img_panel = tk.Frame(self.video_wrap, bg="#1f2937", bd=1, relief="solid")
-        tk.Label(self.img_panel, text="红外夜视 / 滤光片", bg="#1f2937", fg="#e5e7eb",
+        # ---- 夜视悬浮面板（左下角，默认隐藏）----
+        self.night_panel = tk.Frame(self.video_wrap, bg="#1f2937", bd=1, relief="solid")
+        tk.Label(self.night_panel, text="红外夜视 / 滤光片", bg="#1f2937", fg="#e5e7eb",
                  font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
-        irf = tk.Frame(self.img_panel, bg="#1f2937")
+        irf = tk.Frame(self.night_panel, bg="#1f2937")
         irf.pack(padx=8)
         for txt, val in (("自动", "AUTO"), ("白天", "ON"), ("夜视", "OFF")):
             tk.Button(irf, text=txt, width=6, bg="#374151", fg="#fff",
@@ -3388,9 +3422,16 @@ class NetCamWindow(tk.Toplevel):
                       font=("Microsoft YaHei UI", 9), cursor="hand2",
                       command=lambda v=val: self._imaging_apply(ircut=v)).pack(
                 side="left", padx=3)
-        tk.Label(self.img_panel, text="抗闪烁（市电频率）", bg="#1f2937", fg="#e5e7eb",
+        self.img_status_var = tk.StringVar(value="")
+        tk.Label(self.night_panel, textvariable=self.img_status_var, bg="#1f2937",
+                 fg="#93c5fd", font=("Microsoft YaHei UI", 8), wraplength=260,
+                 justify="left").pack(anchor="w", padx=10, pady=(6, 10))
+
+        # ---- 抗闪烁悬浮面板（左下角，默认隐藏）----
+        self.flicker_panel = tk.Frame(self.video_wrap, bg="#1f2937", bd=1, relief="solid")
+        tk.Label(self.flicker_panel, text="抗闪烁（市电频率）", bg="#1f2937", fg="#e5e7eb",
                  font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
-        ff = tk.Frame(self.img_panel, bg="#1f2937")
+        ff = tk.Frame(self.flicker_panel, bg="#1f2937")
         ff.pack(padx=8)
         for txt, val in (("50Hz", "50Hz"), ("60Hz", "60Hz"), ("关闭", "Off")):
             tk.Button(ff, text=txt, width=6, bg="#374151", fg="#fff",
@@ -3398,8 +3439,7 @@ class NetCamWindow(tk.Toplevel):
                       font=("Microsoft YaHei UI", 9), cursor="hand2",
                       command=lambda v=val: self._imaging_apply(flicker=v)).pack(
                 side="left", padx=3)
-        self.img_status_var = tk.StringVar(value="")
-        tk.Label(self.img_panel, textvariable=self.img_status_var, bg="#1f2937",
+        tk.Label(self.flicker_panel, textvariable=self.img_status_var, bg="#1f2937",
                  fg="#93c5fd", font=("Microsoft YaHei UI", 8), wraplength=260,
                  justify="left").pack(anchor="w", padx=10, pady=(6, 10))
 
@@ -3649,6 +3689,8 @@ class NetCamWindow(tk.Toplevel):
         btn_fill.pack(side="left")
         btn_copy = ttk.Button(bar, text="复制 IP")
         btn_copy.pack(side="left", padx=6)
+        btn_save = ttk.Button(bar, text="💾 存为通道")
+        btn_save.pack(side="left")
         ttk.Button(bar, text="关闭", command=dlg.destroy).pack(side="right")
 
         def selected_row():
@@ -3680,7 +3722,8 @@ class NetCamWindow(tk.Toplevel):
         def set_busy(busy, msg):
             self._lan_scanning = busy
             state = "disabled" if busy else "normal"
-            for b in (btn_scan, btn_onvif, btn_rtsp, btn_fill, btn_copy):
+            for b in (btn_scan, btn_onvif, btn_rtsp, btn_fill, btn_copy,
+                      btn_save):
                 b.configure(state=state)
             status_var.set(msg)
 
@@ -3797,6 +3840,34 @@ class NetCamWindow(tk.Toplevel):
             dlg.clipboard_append(r["ip"])
             status_var.set("已复制 IP：%s" % r["ip"])
 
+        def save_as_device():
+            r = selected_row()
+            if not r:
+                messagebox.showinfo("提示", "请先在列表中选择一台设备。", parent=dlg)
+                return
+            apply_cred()
+            ip = r.get("ip") or ""
+            url = self.url_var.get().strip()
+            if not url or (ip and ip not in url):
+                url = r.get("rtsp") or ""
+            if not url:
+                messagebox.showwarning(
+                    "提示", "该设备暂无 RTSP 地址，请先点“ONVIF 获取并连接”或“填入 RTSP”。",
+                    parent=dlg)
+                return
+            default_name = r.get("model") or ip or "摄像头"
+            name = simpledialog.askstring(
+                "保存为摄像头通道",
+                "给 %s 起个名字（如：门口、车间1、后院）：" % ip,
+                initialvalue=default_name, parent=dlg)
+            if name is None:
+                return
+            name = name.strip() or default_name
+            self._upsert_device(
+                name, url, self.user_var.get().strip(), self.pwd_var.get(),
+                "", "", ip)
+            status_var.set("已保存到“我的摄像头”：%s（下次可直接连接）" % name)
+
         def on_double(_event):
             r = selected_row()
             if not r:
@@ -3813,6 +3884,7 @@ class NetCamWindow(tk.Toplevel):
         btn_rtsp.configure(command=lambda: fill_rtsp(True))
         btn_fill.configure(command=lambda: fill_rtsp(False))
         btn_copy.configure(command=copy_ip)
+        btn_save.configure(command=save_as_device)
         dlg.protocol("WM_DELETE_WINDOW",
                      lambda: (setattr(self, "_lan_dlg", None), dlg.destroy()))
         dlg.after(300, do_scan)
@@ -3843,9 +3915,360 @@ class NetCamWindow(tk.Toplevel):
             cfg["netcam_history"] = self.history[:12]
             cfg["netcam_save_dir"] = self.dir_var.get().strip()
             cfg["netcam_transport"] = self.transport_var.get()
+            cfg["netcam_devices"] = self.devices
             save_config(cfg)
         except Exception:
             pass
+
+    # ---------------- 摄像头通道（类似录像机） ----------------
+    @staticmethod
+    def _ip_from_url(url):
+        try:
+            from urllib.parse import urlparse
+            return urlparse(url).hostname or ""
+        except Exception:
+            return ""
+
+    def _device_label(self, d):
+        name = (d.get("name") or "").strip()
+        ip = (d.get("ip") or "").strip() or self._ip_from_url(d.get("url", ""))
+        if name and ip:
+            return "%s（%s）" % (name, ip)
+        return name or ip or d.get("url", "")
+
+    def _refresh_dev_cb(self, select_idx=None):
+        labels = [self._device_label(d) for d in self.devices]
+        try:
+            self.dev_cb["values"] = labels
+        except Exception:
+            return
+        if select_idx is not None and 0 <= select_idx < len(labels):
+            self.dev_cb.current(select_idx)
+            self._cur_dev_idx = select_idx
+        elif not labels:
+            self.dev_var.set("")
+            self._cur_dev_idx = -1
+
+    def _on_device_pick(self):
+        idx = self.dev_cb.current()
+        if idx >= 0:
+            self._load_device(idx)
+
+    def _load_device(self, idx):
+        if not (0 <= idx < len(self.devices)):
+            return
+        d = self.devices[idx]
+        self.url_var.set(d.get("url", ""))
+        self.user_var.set(d.get("user", ""))
+        self.pwd_var.set(d.get("pwd", ""))
+        if d.get("dir"):
+            self.dir_var.set(d["dir"])
+            self.save_dir = d["dir"]
+        self._cur_dev_idx = idx
+        self._cur_dev_name = d.get("name", "")
+        self._loaded_url = d.get("url", "")
+        self.log("已选择通道「%s」，录像/抓拍目录：%s" % (
+            self._device_label(d), d.get("dir") or "全局默认"), "dim")
+
+    def connect_selected_device(self):
+        idx = self.dev_cb.current()
+        if idx < 0:
+            messagebox.showinfo(
+                "提示",
+                "请先在“我的摄像头”下拉中选择一个通道；\n"
+                "或填好地址后点“保存当前”。", parent=self)
+            return
+        self._load_device(idx)
+        self.connect()
+
+    def _upsert_device(self, name, url, user="", pwd="", dir_="",
+                       onvif="", ip="", select=True, update_idx=-1):
+        url = (url or "").strip()
+        if not url:
+            return -1
+        ip = (ip or "").strip() or self._ip_from_url(url)
+        name = (name or "").strip() or ip or "摄像头"
+        # 显式编辑某通道时更新它；否则按 URL/IP 匹配，匹配不到就新增，
+        # 避免“下拉还停在旧通道、却填了新地址”时误覆盖。
+        idx = update_idx if 0 <= update_idx < len(self.devices) else -1
+        if idx < 0:
+            for i, d in enumerate(self.devices):
+                if d.get("url") == url or (ip and d.get("ip") == ip):
+                    idx = i
+                    break
+        if idx >= 0:
+            d = self.devices[idx]
+            d["name"] = name
+            d["url"] = url
+            d["user"] = user
+            d["pwd"] = pwd
+            if dir_:
+                d["dir"] = dir_
+            if onvif:
+                d["onvif"] = onvif
+            if ip:
+                d["ip"] = ip
+        else:
+            d = {"name": name, "url": url, "user": user, "pwd": pwd,
+                 "dir": dir_, "onvif": onvif, "ip": ip}
+            self.devices.append(d)
+            idx = len(self.devices) - 1
+        self._persist_devices()
+        if select:
+            self._refresh_dev_cb(idx)
+            self._cur_dev_idx = idx
+            self._cur_dev_name = name
+        return idx
+
+    def save_current_device(self):
+        url = self.url_var.get().strip()
+        if not url:
+            messagebox.showwarning("提示", "请先填写或选择摄像头地址。", parent=self)
+            return
+        ip = self._ip_from_url(url)
+        cur = self.dev_cb.current()
+        default_name = ""
+        if 0 <= cur < len(self.devices):
+            default_name = self.devices[cur].get("name", "")
+        if not default_name:
+            default_name = ip or "摄像头"
+        name = simpledialog.askstring(
+            "保存摄像头通道",
+            "给这路摄像头起个名字（如：门口、车间1、后院）：",
+            initialvalue=default_name, parent=self)
+        if name is None:
+            return
+        name = name.strip() or ip or "摄像头"
+        d = self.dir_var.get().strip() or self.save_dir
+        # 仅当表单地址仍是所选通道原地址时，才视为“编辑该通道”；
+        # 若地址已改成另一路，则按新地址匹配或新增，不覆盖旧通道。
+        update_idx = -1
+        cur = self.dev_cb.current()
+        if (0 <= cur < len(self.devices) and self._loaded_url and
+                self._loaded_url == self.devices[cur].get("url")):
+            update_idx = cur
+        self._upsert_device(
+            name, url, self.user_var.get().strip(), self.pwd_var.get(),
+            d, "", ip, update_idx=update_idx)
+        self.log("已保存通道「%s」（%s），录像目录：%s" % (name, ip, d), "ok")
+
+    def delete_selected_device(self):
+        idx = self.dev_cb.current()
+        if idx < 0:
+            messagebox.showinfo("提示", "请先选择要删除的通道。", parent=self)
+            return
+        d = self.devices[idx]
+        if not messagebox.askyesno(
+                "确认删除",
+                "确定删除通道「%s」吗？\n（仅删除本机保存的连接信息，不会删除录像文件）"
+                % self._device_label(d), parent=self):
+            return
+        del self.devices[idx]
+        self._persist_devices()
+        self._refresh_dev_cb()
+        self._cur_dev_idx = -1
+        self._cur_dev_name = ""
+        self.log("已删除通道：%s" % self._device_label(d), "dim")
+
+    def _persist_devices(self):
+        try:
+            cfg = getattr(self.app, "cfg", None)
+            if cfg is None:
+                return
+            cfg["netcam_devices"] = self.devices
+            save_config(cfg)
+        except Exception:
+            pass
+
+    def open_device_manager(self):
+        if getattr(self, "_dev_mgr_dlg", None) is not None and \
+                self._dev_mgr_dlg.winfo_exists():
+            self._dev_mgr_dlg.lift()
+            return
+        dlg = tk.Toplevel(self)
+        self._dev_mgr_dlg = dlg
+        dlg.title("摄像头通道管理（类似录像机通道）")
+        dlg.geometry("840x470")
+        dlg.minsize(740, 390)
+        dlg.configure(bg="#dde5ee")
+        dlg.transient(self)
+
+        ttk.Label(dlg,
+                  text="共 %d 路摄像头；双击可直接连接。每路可单独设置录像/抓拍保存目录。"
+                       % len(self.devices),
+                  foreground="#475569").pack(anchor="w", padx=14, pady=(12, 6))
+
+        cols = ("name", "ip", "dir", "url")
+        tree = ttk.Treeview(dlg, columns=cols, show="headings", selectmode="browse")
+        tree.heading("name", text="名称")
+        tree.heading("ip", text="IP")
+        tree.heading("dir", text="录像/抓拍目录")
+        tree.heading("url", text="视频流地址")
+        tree.column("name", width=130, anchor="w")
+        tree.column("ip", width=120, anchor="w")
+        tree.column("dir", width=220, anchor="w")
+        tree.column("url", width=300, anchor="w")
+        vsb = ttk.Scrollbar(dlg, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True, padx=(14, 0), pady=(0, 8))
+        vsb.pack(side="left", fill="y", pady=(0, 8), padx=(0, 4))
+
+        def render():
+            tree.delete(*tree.get_children())
+            for i, d in enumerate(self.devices):
+                tree.insert("", "end", iid=str(i), values=(
+                    d.get("name", ""), d.get("ip", ""),
+                    d.get("dir", "") or "（全局默认）", d.get("url", "")))
+
+        def selected_idx():
+            sel = tree.selection()
+            if not sel:
+                return -1
+            try:
+                return int(sel[0])
+            except Exception:
+                return -1
+
+        def add():
+            data = self._edit_device_dialog(None)
+            if data:
+                self._upsert_device(data["name"], data["url"], data["user"],
+                                    data["pwd"], data["dir"], data["onvif"],
+                                    data["ip"])
+                render()
+
+        def edit():
+            i = selected_idx()
+            if i < 0:
+                messagebox.showinfo("提示", "请先选择一路摄像头。", parent=dlg)
+                return
+            data = self._edit_device_dialog(self.devices[i])
+            if data:
+                self._upsert_device(data["name"], data["url"], data["user"],
+                                    data["pwd"], data["dir"], data["onvif"],
+                                    data["ip"], select=False, update_idx=i)
+                render()
+                self._refresh_dev_cb(i)
+
+        def remove():
+            i = selected_idx()
+            if i < 0:
+                return
+            d = self.devices[i]
+            if messagebox.askyesno("确认删除",
+                                   "删除通道「%s」？" % self._device_label(d),
+                                   parent=dlg):
+                del self.devices[i]
+                self._persist_devices()
+                self._refresh_dev_cb()
+                render()
+
+        def connect():
+            i = selected_idx()
+            if i < 0:
+                messagebox.showinfo("提示", "请先选择一路摄像头。", parent=dlg)
+                return
+            self._load_device(i)
+            dlg.destroy()
+            self.connect()
+
+        tree.bind("<Double-1>", lambda _e: connect())
+
+        bar = ttk.Frame(dlg)
+        bar.pack(fill="x", padx=14, pady=(0, 12))
+        ttk.Button(bar, text="新增", command=add).pack(side="left")
+        ttk.Button(bar, text="编辑", command=edit).pack(side="left", padx=6)
+        ttk.Button(bar, text="删除", command=remove).pack(side="left")
+        ttk.Button(bar, text="连接选中", command=connect).pack(side="left", padx=6)
+        ttk.Button(bar, text="关闭", command=dlg.destroy).pack(side="right")
+
+        def on_close():
+            self._dev_mgr_dlg = None
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", on_close)
+        render()
+
+    def _edit_device_dialog(self, existing):
+        """模态编辑单路通道，返回 dict 或 None。"""
+        d = existing or {}
+        dlg = tk.Toplevel(self)
+        dlg.title("编辑摄像头通道" if existing else "新增摄像头通道")
+        dlg.geometry("580x440")
+        dlg.minsize(540, 410)
+        dlg.configure(bg="#dde5ee")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        vars_ = {}
+        rows = [
+            ("名称（如：门口）", "name", 34),
+            ("视频流地址 rtsp://…", "url", 48),
+            ("用户名", "user", 20),
+            ("密码", "pwd", 20),
+            ("ONVIF 地址（可选）", "onvif", 48),
+            ("IP（可选，留空自动解析）", "ip", 24),
+        ]
+        for r, (label, key, w) in enumerate(rows):
+            ttk.Label(dlg, text=label).grid(row=r, column=0, sticky="e",
+                                            padx=(14, 6), pady=5)
+            var = tk.StringVar(value=d.get(key, ""))
+            ttk.Entry(dlg, textvariable=var, width=w,
+                      show="*" if key == "pwd" else "").grid(
+                row=r, column=1, sticky="we", padx=(0, 14), pady=5)
+            vars_[key] = var
+
+        ttk.Label(dlg, text="录像/抓拍目录（留空用全局目录）").grid(
+            row=len(rows), column=0, sticky="e", padx=(14, 6), pady=5)
+        dir_var = tk.StringVar(value=d.get("dir", ""))
+        ttk.Entry(dlg, textvariable=dir_var, width=38).grid(
+            row=len(rows), column=1, sticky="we", padx=(0, 6), pady=5)
+
+        def browse():
+            init = dir_var.get() or self.save_dir or SHOT_DIR_DEFAULT
+            p = filedialog.askdirectory(title="选择该通道的录像保存目录",
+                                         initialdir=init, parent=dlg)
+            if p:
+                dir_var.set(p)
+
+        ttk.Button(dlg, text="浏览…", command=browse).grid(
+            row=len(rows), column=2, padx=(0, 14), pady=5)
+        dlg.columnconfigure(1, weight=1)
+
+        result = {"ok": False}
+
+        def ok():
+            url = vars_["url"].get().strip()
+            if not url:
+                messagebox.showwarning("提示", "请填写视频流地址。", parent=dlg)
+                return
+            result.update({
+                "name": vars_["name"].get().strip(),
+                "url": url,
+                "user": vars_["user"].get().strip(),
+                "pwd": vars_["pwd"].get(),
+                "onvif": vars_["onvif"].get().strip(),
+                "ip": vars_["ip"].get().strip(),
+                "dir": dir_var.get().strip(),
+            })
+            result["ok"] = True
+            dlg.destroy()
+
+        bf = ttk.Frame(dlg)
+        bf.grid(row=len(rows) + 1, column=0, columnspan=3, pady=14)
+        ttk.Button(bf, text="保存", command=ok).pack(side="left", padx=8)
+        ttk.Button(bf, text="取消", command=dlg.destroy).pack(side="left")
+        dlg.bind("<Return>", lambda _e: ok())
+        dlg.wait_window()
+        return result if result["ok"] else None
+
+    def _file_prefix(self):
+        import re
+        name = (self._cur_dev_name or "").strip()
+        if not name:
+            return "网络摄像头"
+        safe = re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_")
+        return (safe[:30] or "网络摄像头")
 
     def log(self, msg, level="info"):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
@@ -3919,6 +4342,13 @@ class NetCamWindow(tk.Toplevel):
             self.history.insert(0, raw)
             self.history = self.history[:12]
             self.url_cb["values"] = self.history
+        # 若该地址属于已保存通道，记录通道名用于抓拍/录像文件命名
+        self._cur_dev_name = ""
+        ip = self._ip_from_url(raw)
+        for d in self.devices:
+            if d.get("url") == raw or (ip and d.get("ip") == ip):
+                self._cur_dev_name = d.get("name", "")
+                break
         self._persist()
 
         self.running = True
@@ -3949,7 +4379,7 @@ class NetCamWindow(tk.Toplevel):
         self.btn_shot.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
         for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
-                  self.btn_ptz, self.btn_img, self.btn_feat):
+                  self.btn_ptz, self.btn_night, self.btn_flicker, self.btn_feat):
             b.configure(state="disabled")
         self.status_var.set("状态：已断开")
         self.video.configure(image="", text="已断开\n\n可修改地址后重新连接。")
@@ -4033,7 +4463,7 @@ class NetCamWindow(tk.Toplevel):
         self.btn_shot.configure(state="normal")
         self.btn_rec.configure(state="normal")
         for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
-                  self.btn_ptz, self.btn_img, self.btn_feat):
+                  self.btn_ptz, self.btn_night, self.btn_flicker, self.btn_feat):
             b.configure(state="normal")
         self.status_var.set("状态：已连接 %dx%d" % (w, h))
         self.log("连接成功：%dx%d%s。" % (
@@ -4069,7 +4499,7 @@ class NetCamWindow(tk.Toplevel):
         self.btn_shot.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
         for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
-                  self.btn_ptz, self.btn_img, self.btn_feat):
+                  self.btn_ptz, self.btn_night, self.btn_flicker, self.btn_feat):
             b.configure(state="disabled")
         self.status_var.set("状态：连接失败")
         self.video.configure(image="", text="连接失败\n\n请查看下方日志中的原因与解决提示。")
@@ -4086,7 +4516,7 @@ class NetCamWindow(tk.Toplevel):
             self.btn_shot.configure(state="disabled")
             self.btn_rec.configure(state="disabled")
             for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
-                      self.btn_ptz, self.btn_img, self.btn_feat):
+                      self.btn_ptz, self.btn_night, self.btn_flicker, self.btn_feat):
                 b.configure(state="disabled")
 
     # ---------------- 画面刷新（UI 线程定时取最新帧） ----------------
@@ -4178,7 +4608,9 @@ class NetCamWindow(tk.Toplevel):
         except Exception as e:
             messagebox.showerror("错误", "无法创建保存目录：%s" % e, parent=self)
             return
-        fn = "网络摄像头_%s.jpg" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        fn = "%s_%s.jpg" % (
+            self._file_prefix(),
+            datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
         path = os.path.join(d, fn)
         cv2, _I, _T = self._import_cv2()
         try:
@@ -4249,7 +4681,9 @@ class NetCamWindow(tk.Toplevel):
             d = self.dir_var.get().strip() or self.save_dir
             try:
                 os.makedirs(d, exist_ok=True)
-                fn = "网络摄像头_%s.mp4" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                fn = "%s_%s.mp4" % (
+                    self._file_prefix(),
+                    datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
                 dst = os.path.join(d, fn)
                 shutil.move(tmp, dst)
                 self.after(0, lambda: self.log("录像已保存：%s" % dst, "ok"))
@@ -4355,7 +4789,7 @@ class NetCamWindow(tk.Toplevel):
 
     # ---------------- 悬浮面板切换 ----------------
     def _hide_overlays(self):
-        for name in ("ptz_panel", "img_panel", "feat_panel"):
+        for name in ("ptz_panel", "night_panel", "flicker_panel", "feat_panel"):
             w = getattr(self, name, None)
             if w is not None:
                 try:
@@ -4425,24 +4859,30 @@ class NetCamWindow(tk.Toplevel):
         threading.Thread(target=work, daemon=True).start()
 
     # ---------------- 夜视 / 抗闪烁 ----------------
-    def toggle_img_panel(self):
-        if self.img_panel.winfo_ismapped():
-            self.img_panel.place_forget()
+    def _toggle_imaging_panel(self, panel, title):
+        if panel.winfo_ismapped():
+            panel.place_forget()
             return
 
         def show(info):
             if not info or not info.get("imaging_xaddr") or not info.get("video_source_token"):
                 messagebox.showinfo(
-                    "夜视 / 抗闪烁",
+                    title,
                     "未获取到成像(Imaging)服务或视频源。\n"
                     "可能需要账号密码、设备不支持，或该功能由厂商私有协议提供。",
                     parent=self)
                 return
-            self._show_overlay(self.img_panel, "sw", 8, -52)
+            self._show_overlay(panel, "sw", 8, -52)
             self.img_status_var.set("正在读取当前设置…")
             self._imaging_refresh(self.img_status_var)
 
         self._ensure_onvif(show)
+
+    def toggle_night_panel(self):
+        self._toggle_imaging_panel(self.night_panel, "红外夜视")
+
+    def toggle_flicker_panel(self):
+        self._toggle_imaging_panel(self.flicker_panel, "抗闪烁")
 
     def _imaging_refresh(self, status_var):
         info = self.onvif_info
@@ -5492,7 +5932,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.4.0" % APP_NAME)
+        self.title("%s  v1.5.0" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _app_icon = self._load_caishen(256)
@@ -6251,7 +6691,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.4.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.5.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
