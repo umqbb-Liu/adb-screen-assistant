@@ -19,14 +19,42 @@ ADB投屏调试助手 — 开源组件与许可说明
 - Apache-2.0 全文：https://www.apache.org/licenses/LICENSE-2.0
 - 随附许可：tools/scrcpy/LICENSE.txt
 
-三、scrcpy 运行所依赖的开源库
+三、网络摄像头抓取所使用的 Python 开源库
+“网络摄像头抓取”功能在电脑侧直接拉取 RTSP / HTTP(MJPEG、HLS 等) 视频流，
+使用以下开源库解码与显示（随 Python 环境打包，非可执行文件形式）：
+
+1. OpenCV（opencv-python，含 FFmpeg 后端）
+- 版本：5.1.0
+- 版权：Copyright (C) OpenCV team / Itseez 等贡献者
+- 许可证：Apache License 2.0
+- 官方来源：https://github.com/opencv/opencv
+- Apache-2.0 全文：https://www.apache.org/licenses/LICENSE-2.0
+- 说明：OpenCV 的 FFmpeg 后端还包含 FFmpeg 相关动态库，其许可以 FFmpeg 官方声明为准。
+
+2. NumPy
+- 版本：2.0.x
+- 版权：Copyright (C) NumPy Developers
+- 许可证：BSD 3-Clause License
+- 官方来源：https://github.com/numpy/numpy
+- 许可全文：https://opensource.org/licenses/BSD-3-Clause
+
+3. Pillow（PIL）
+- 版本：11.x
+- 版权：Copyright (C) Pillow Contributors / Secret Labs AB
+- 许可证：Historical Permission Notice and Disclaimer（HPND，MIT 类宽松许可）
+- 官方来源：https://github.com/python-pillow/Pillow
+- 许可全文：https://github.com/python-pillow/Pillow/blob/main/LICENSE
+
+四、scrcpy 运行所依赖的开源库
 scrcpy 的 Windows 发行包还包含 FFmpeg（avcodec / avformat / avutil / swresample）、
 SDL3、libusb 等开源运行库，其版权与具体许可条款以各组件官方声明及随附文件为准。
 
-四、许可与免责
+五、许可与免责
 Apache License 2.0 完整文本可在 https://www.apache.org/licenses/LICENSE-2.0 获取。
+BSD-3-Clause 与 HPND 许可全文分别见上述官方链接。
 本软件按“现状”提供，不附带任何明示或默示担保；在法律允许的范围内，
 作者不对使用本软件造成的任何直接或间接损失承担责任。
 
-五、隐私说明
+六、隐私说明
 本软件不收集、不上传任何设备数据；所有调试命令均在本机与已授权的安卓设备之间直接执行。
+网络摄像头地址（含可能的账号密码）仅保存在本机 config.json 中，不会上传。

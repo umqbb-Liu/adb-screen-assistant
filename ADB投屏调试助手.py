@@ -332,6 +332,9 @@ DEFAULT_CONFIG = {
     "extra_args": "",
     "auto_refresh": True,
     "screenshot_dir": "",
+    "netcam_history": [],
+    "netcam_save_dir": "",
+    "netcam_transport": "自动识别",
 }
 
 
@@ -1212,6 +1215,7 @@ class ToolboxWindow(tk.Toplevel):
         ])
         col(2, "相机控制（配合投屏）", [
             ("📷 相机控制台（拍照/录像/切换）", "camera_window"),
+            ("🌐 网络摄像头抓取（RTSP/HTTP）", "netcam"),
             ("摄像头信息（前/后）", "camera_info"),
             ("相机照片/视频拉取", "cam_pull"),
         ])
@@ -1221,6 +1225,8 @@ class ToolboxWindow(tk.Toplevel):
             self.app.open_serial_terminal()
         elif key == "camera_window":
             self.app.open_camera_window()
+        elif key == "netcam":
+            self.app.open_netcam_window()
         elif key == "app_manager":
             self.app.open_app_manager()
         else:
@@ -2563,6 +2569,908 @@ class CameraWindow(tk.Toplevel):
 
 
 # ----------------------------------------------------------------------------
+# ONVIF 客户端（纯标准库）：局域网 WS-Discovery 发现 + 账号认证 + GetStreamUri
+# 注意：ONVIF 本身不传视频，只负责发现/管理/取流地址；拿到的通常是 RTSP URL。
+# ----------------------------------------------------------------------------
+def _onvif_localname(tag):
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _onvif_find_first(root, name):
+    for e in root.iter():
+        if _onvif_localname(e.tag) == name:
+            return e
+    return None
+
+
+def _onvif_find_all(root, name):
+    return [e for e in root.iter() if _onvif_localname(e.tag) == name]
+
+
+def _onvif_soap_post(url, body, timeout=8):
+    import urllib.request
+    data = body.encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/soap+xml; charset=utf-8")
+    req.add_header("Content-Length", str(len(data)))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "ignore")
+
+
+def _onvif_security_header(user, pwd):
+    import base64
+    import hashlib
+    import uuid as _uuid
+    nonce = os.urandom(16)
+    created = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    digest = base64.b64encode(
+        hashlib.sha1(nonce + created.encode("utf-8") + (pwd or "").encode("utf-8")).digest()
+    ).decode("ascii")
+    nonce_b64 = base64.b64encode(nonce).decode("ascii")
+    return (
+        '<s:Header><wsse:Security s:mustUnderstand="1" '
+        'xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">'
+        '<wsse:UsernameToken>'
+        '<wsse:Username>%s</wsse:Username>'
+        '<wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">%s</wsse:Password>'
+        '<wsse:Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">%s</wsse:Nonce>'
+        '<wsu:Created xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">%s</wsu:Created>'
+        '</wsse:UsernameToken></wsse:Security></s:Header>'
+        % (user or "", digest, nonce_b64, created)
+    )
+
+
+def _onvif_envelope(inner, user, pwd):
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
+        'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
+        'xmlns:tt="http://www.onvif.org/ver10/schema">'
+        + (_onvif_security_header(user, pwd) if user else "")
+        + '<s:Body>' + inner + '</s:Body></s:Envelope>'
+    )
+
+
+def onvif_discover(timeout=3.0):
+    """WS-Discovery 局域网发现，返回 [(ip, xaddr)]，去重。"""
+    import socket
+    import uuid as _uuid
+    msg = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" '
+        'xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" '
+        'xmlns:dn="http://www.onvif.org/ver10/network/wsdl">'
+        '<s:Header>'
+        '<a:Action s:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action>'
+        '<a:MessageID>urn:uuid:%s</a:MessageID>'
+        '<a:ReplyTo><a:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>'
+        '<a:To s:mustUnderstand="1">urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>'
+        '</s:Header>'
+        '<s:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></s:Body>'
+        '</s:Envelope>' % str(_uuid.uuid4())
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("", 0))
+        sock.settimeout(timeout)
+        sock.sendto(msg.encode("utf-8"), ("239.255.255.250", 3702))
+        found = []
+        seen = set()
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            ip = addr[0]
+            if ip in seen:
+                continue
+            xaddrs = []
+            try:
+                root = ET.fromstring(data.decode("utf-8", "ignore"))
+                for e in _onvif_find_all(root, "XAddrs"):
+                    if e.text:
+                        xaddrs = [x.strip() for x in e.text.split() if x.strip()]
+                        break
+            except Exception:
+                xaddrs = []
+            if xaddrs:
+                seen.add(ip)
+                found.append((ip, xaddrs[0]))
+        return found
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def onvif_get_stream_uri(ip, port=80, user="", pwd="", timeout=8):
+    """按标准流程获取首个 Profile 的 RTSP 地址。返回 (rtsp_url, model)。"""
+    base = "http://%s:%s" % (ip, port or 80)
+    device_paths = [
+        "/onvif/device_service", "/onvif/Device", "/device_service",
+        "/onvif/device", "/onvif/device_service/",
+    ]
+    device_url = None
+    cap_xml = None
+    last_err = ""
+    for path in device_paths:
+        url = base + path
+        try:
+            body = _onvif_envelope(
+                '<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>',
+                user, pwd)
+            cap_xml = _onvif_soap_post(url, body, timeout)
+            device_url = url
+            break
+        except Exception as e:
+            last_err = str(e)
+            continue
+    if cap_xml is None:
+        raise RuntimeError("无法连接 ONVIF 设备服务（%s）：%s" % (base, last_err))
+
+    root = ET.fromstring(cap_xml)
+    # 型号（可选，失败不影响取流）
+    model = ""
+    try:
+        info_body = _onvif_envelope("<tds:GetDeviceInformation/>", user, pwd)
+        info_xml = _onvif_soap_post(device_url, info_body, timeout)
+        iroot = ET.fromstring(info_xml)
+        m = _onvif_find_first(iroot, "Model")
+        if m is not None and m.text:
+            model = m.text.strip()
+    except Exception:
+        model = ""
+
+    # 找 Media 服务地址（优先 Media，其次 Media2）
+    media_url = ""
+    for media_tag in ("Media", "Media2"):
+        for e in root.iter():
+            if _onvif_localname(e.tag) == media_tag:
+                x = _onvif_find_first(e, "XAddr")
+                if x is not None and x.text and x.text.strip():
+                    media_url = x.text.strip()
+                    break
+        if media_url:
+            break
+    if not media_url:
+        # 兜底：常见 media 路径
+        media_url = base + "/onvif/media_service"
+
+    # GetProfiles
+    prof_body = _onvif_envelope("<trt:GetProfiles/>", user, pwd)
+    prof_xml = _onvif_soap_post(media_url, prof_body, timeout)
+    proot = ET.fromstring(prof_xml)
+    token = ""
+    for e in proot.iter():
+        if _onvif_localname(e.tag) == "Profiles":
+            t = e.get("token")
+            if t:
+                token = t
+                break
+    if not token:
+        raise RuntimeError("未获取到媒体 Profile（可能账号无权限或设备不支持 ONVIF 媒体服务）。")
+
+    # GetStreamUri（RTP-Unicast / RTSP）
+    stream_inner = (
+        '<trt:GetStreamUri>'
+        '<trt:StreamSetup>'
+        '<tt:Stream>RTP-Unicast</tt:Stream>'
+        '<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport>'
+        '</trt:StreamSetup>'
+        '<trt:ProfileToken>%s</trt:ProfileToken>'
+        '</trt:GetStreamUri>' % token
+    )
+    uri_xml = _onvif_soap_post(media_url, _onvif_envelope(stream_inner, user, pwd), timeout)
+    uroot = ET.fromstring(uri_xml)
+    uri_el = _onvif_find_first(uroot, "Uri")
+    if uri_el is None or not (uri_el.text or "").strip():
+        raise RuntimeError("设备未返回 RTSP 流地址。")
+    rtsp = uri_el.text.strip()
+
+    # 若 ONVIF 返回的是不带凭据的地址，且提供了账号密码，则注入
+    if user and "://" in rtsp and "@" not in rtsp.split("://", 1)[1].split("/", 1)[0]:
+        from urllib.parse import quote
+        scheme, rest = rtsp.split("://", 1)
+        rtsp = "%s://%s:%s@%s" % (
+            scheme, quote(user, safe=""), quote(pwd or "", safe=""), rest)
+    return rtsp, model
+
+
+# ----------------------------------------------------------------------------
+# 网络摄像头抓取（电脑侧直接拉流，不依赖安卓设备）
+# 支持两类主流协议：
+#   1) RTSP（安防摄像头，rtsp://user:pass@ip:554/...，TCP/UDP）
+#   2) HTTP 视频流（MJPEG 快照流 / HLS(.m3u8) / HTTP-FLV 等）
+# 预览用 OpenCV(FFmpeg) 解码，抓拍存 JPG，录像用临时英文路径写入后移动到中文目录。
+# ----------------------------------------------------------------------------
+class NetCamWindow(tk.Toplevel):
+    # 常见摄像头取流地址模板（占位符：用户名/密码/IP/端口/通道）
+    TEMPLATES = [
+        ("海康威视 · 主码流", "rtsp://用户名:密码@IP:554/Streaming/Channels/101"),
+        ("海康威视 · 子码流", "rtsp://用户名:密码@IP:554/Streaming/Channels/102"),
+        ("大华 · 主码流", "rtsp://用户名:密码@IP:554/cam/realmonitor?channel=1&subtype=0"),
+        ("大华 · 子码流", "rtsp://用户名:密码@IP:554/cam/realmonitor?channel=1&subtype=1"),
+        ("雄迈/通用 · 主码流", "rtsp://用户名:密码@IP:554/h264/ch1/main/av_stream"),
+        ("宇视 · 主码流", "rtsp://用户名:密码@IP:554/media/video1"),
+        ("HTTP-MJPEG 快照流", "http://IP:端口/video.cgi"),
+        ("HLS 直播流", "http://IP:端口/live/index.m3u8"),
+    ]
+    TRANSPORTS = ["自动识别", "RTSP / TCP（稳定低延迟）", "RTSP / UDP", "HTTP / MJPEG / HLS"]
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.app = master
+        self.title("网络摄像头抓取（RTSP / HTTP）")
+        self.geometry("900x760")
+        self.minsize(800, 680)
+        self.configure(bg="#dde5ee")
+
+        self.cap = None
+        self.reader = None
+        self.running = False
+        self._lock = threading.Lock()
+        self.latest = None
+        self.tick_job = None
+        self.tk_img = None
+        self.frame_w = 0
+        self.frame_h = 0
+        self.stream_fps = 0.0
+        self.shown_frames = 0
+        self._fps_t0 = time.time()
+        self._fps_n = 0
+        self._stat_job = None
+
+        self.writer = None
+        self.recording = False
+        self._rec_tmp = ""
+        self._rec_start = 0.0
+        self._finalize_rec = False
+
+        cfg = getattr(self.app, "cfg", {}) or {}
+        self.history = [u for u in (cfg.get("netcam_history") or []) if u]
+        self.save_dir = cfg.get("netcam_save_dir") or os.path.join(
+            SHOT_DIR_DEFAULT, "网络摄像头")
+        try:
+            os.makedirs(self.save_dir, exist_ok=True)
+        except Exception:
+            pass
+
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(200, self._tick)
+        self.after(500, self._stat_tick)
+        self.log("就绪：选择协议、填入摄像头地址（或选模板），点“连接”。", "dim")
+
+    # ---------------- UI ----------------
+    def _build_ui(self):
+        top = ttk.LabelFrame(self, text="流地址（RTSP / HTTP）", padding=(10, 8))
+        top.pack(fill="x", padx=10, pady=(10, 6))
+
+        r1 = ttk.Frame(top)
+        r1.pack(fill="x")
+        ttk.Label(r1, text="协议").pack(side="left")
+        self.transport_var = tk.StringVar(value=self.TRANSPORTS[0])
+        self.transport_cb = ttk.Combobox(
+            r1, textvariable=self.transport_var, values=self.TRANSPORTS,
+            width=22, state="readonly")
+        self.transport_cb.pack(side="left", padx=(4, 10))
+
+        ttk.Label(r1, text="地址").pack(side="left")
+        self.url_var = tk.StringVar()
+        self.url_cb = ttk.Combobox(r1, textvariable=self.url_var,
+                                   values=self.history, width=52)
+        self.url_cb.pack(side="left", fill="x", expand=True, padx=4)
+        self.url_cb.bind("<Return>", lambda e: self.connect())
+        self.btn_conn = ttk.Button(r1, text="连接", command=self.connect)
+        self.btn_conn.pack(side="left", padx=(4, 0))
+        self.btn_disc = ttk.Button(r1, text="断开", command=self.disconnect,
+                                   state="disabled")
+        self.btn_disc.pack(side="left", padx=(4, 0))
+
+        r2 = ttk.Frame(top)
+        r2.pack(fill="x", pady=(6, 0))
+        ttk.Label(r2, text="用户名").pack(side="left")
+        self.user_var = tk.StringVar()
+        ttk.Entry(r2, textvariable=self.user_var, width=14).pack(side="left", padx=(4, 8))
+        ttk.Label(r2, text="密码").pack(side="left")
+        self.pwd_var = tk.StringVar()
+        ttk.Entry(r2, textvariable=self.pwd_var, width=14, show="*").pack(side="left", padx=(4, 8))
+        ttk.Label(r2, text="（若地址已含 user:pass 可留空）",
+                  foreground="#94a3b8").pack(side="left")
+
+        r3 = ttk.Frame(top)
+        r3.pack(fill="x", pady=(6, 0))
+        ttk.Label(r3, text="常见模板").pack(side="left")
+        self.tpl_var = tk.StringVar()
+        tpl_names = [n for n, _ in self.TEMPLATES]
+        self.tpl_cb = ttk.Combobox(r3, textvariable=self.tpl_var,
+                                   values=tpl_names, width=22, state="readonly")
+        self.tpl_cb.pack(side="left", padx=(4, 6))
+        self.tpl_cb.bind("<<ComboboxSelected>>", self._apply_template)
+        ttk.Label(r3, text="保存目录").pack(side="left", padx=(10, 0))
+        self.dir_var = tk.StringVar(value=self.save_dir)
+        ttk.Entry(r3, textvariable=self.dir_var, width=34).pack(
+            side="left", fill="x", expand=True, padx=4)
+        ttk.Button(r3, text="浏览…", command=self.choose_dir).pack(side="left")
+        ttk.Button(r3, text="打开目录", command=self.open_dir).pack(side="left", padx=(4, 0))
+
+        r4 = ttk.Frame(top)
+        r4.pack(fill="x", pady=(6, 0))
+        ttk.Button(r4, text="🔍 ONVIF 自动发现 / 获取 RTSP 地址",
+                   command=self.open_onvif_dialog).pack(side="left")
+        ttk.Label(r4, text="（ONVIF 用于发现设备和取流地址，实际画面仍走 RTSP/HTTP）",
+                  foreground="#94a3b8").pack(side="left", padx=8)
+
+        # 视频区
+        vf = ttk.LabelFrame(self, text="实时画面", padding=6)
+        vf.pack(fill="both", expand=True, padx=10, pady=(4, 6))
+        self.video = tk.Label(vf, bg="#0b1220", fg="#94a3b8",
+                              text="未连接\n\n填入 RTSP / HTTP 地址后点“连接”",
+                              font=("Microsoft YaHei UI", 12))
+        self.video.pack(fill="both", expand=True)
+
+        # 控制行
+        ctl = ttk.Frame(self, padding=(10, 0))
+        ctl.pack(fill="x")
+        self.btn_shot = ttk.Button(ctl, text="📷 抓拍保存", command=self.snapshot,
+                                   state="disabled")
+        self.btn_shot.pack(side="left")
+        self.btn_rec = ttk.Button(ctl, text="● 开始录像", command=self.toggle_record,
+                                  state="disabled")
+        self.btn_rec.pack(side="left", padx=6)
+        self.status_var = tk.StringVar(value="状态：未连接")
+        ttk.Label(ctl, textvariable=self.status_var,
+                  foreground="#475569").pack(side="left", padx=8)
+
+        logf = ttk.LabelFrame(self, text="日志", padding=6)
+        logf.pack(fill="x", padx=10, pady=(4, 10))
+        self.logbox = tk.Text(logf, height=6, bg="#eef2f7", fg="#334155",
+                              font=("Consolas", 9), relief="flat", padx=6, pady=4)
+        self.logbox.pack(fill="x")
+        self.logbox.configure(state="disabled")
+
+    def _apply_template(self, _evt=None):
+        name = self.tpl_var.get()
+        for n, url in self.TEMPLATES:
+            if n == name:
+                self.url_var.set(url)
+                self.log("已填入模板：%s，请把 用户名/密码/IP/端口 替换为实际值。" % n, "dim")
+                break
+
+    def open_onvif_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("ONVIF 发现 / 获取 RTSP 地址")
+        dlg.configure(bg="#dde5ee")
+        dlg.geometry("620x430")
+        dlg.minsize(560, 380)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        # 默认从当前地址解析 host
+        default_ip = ""
+        try:
+            u = self.url_var.get().strip()
+            if "://" in u:
+                host = u.split("://", 1)[1].split("/", 1)[0]
+                if "@" in host:
+                    host = host.split("@", 1)[1]
+                default_ip = host.split(":")[0]
+        except Exception:
+            pass
+
+        box = ttk.Frame(dlg, padding=12)
+        box.pack(fill="both", expand=True)
+
+        ttk.Label(box, text="ONVIF 是摄像头的发现/管理标准，获取到的 RTSP 地址可直接连接。",
+                  foreground="#475569", wraplength=580, justify="left").pack(anchor="w")
+
+        f1 = ttk.Frame(box)
+        f1.pack(fill="x", pady=(10, 0))
+        ttk.Label(f1, text="设备 IP").pack(side="left")
+        ip_var = tk.StringVar(value=default_ip)
+        ip_cb = ttk.Combobox(f1, textvariable=ip_var, width=20)
+        ip_cb.pack(side="left", padx=(4, 8))
+        ttk.Label(f1, text="端口").pack(side="left")
+        port_var = tk.StringVar(value="80")
+        ttk.Entry(f1, textvariable=port_var, width=7).pack(side="left", padx=(4, 8))
+        btn_search = ttk.Button(f1, text="搜索局域网")
+        btn_search.pack(side="left")
+
+        f2 = ttk.Frame(box)
+        f2.pack(fill="x", pady=(8, 0))
+        ttk.Label(f2, text="用户名").pack(side="left")
+        user_var = tk.StringVar(value=self.user_var.get())
+        ttk.Entry(f2, textvariable=user_var, width=16).pack(side="left", padx=(4, 8))
+        ttk.Label(f2, text="密码").pack(side="left")
+        pwd_var = tk.StringVar(value=self.pwd_var.get())
+        ttk.Entry(f2, textvariable=pwd_var, width=16, show="*").pack(side="left", padx=(4, 8))
+        btn_get = ttk.Button(f2, text="获取 RTSP 地址")
+        btn_get.pack(side="left")
+
+        status_var = tk.StringVar(value="就绪：可手动填 IP 后获取，或先搜索局域网。")
+        ttk.Label(box, textvariable=status_var, foreground="#475569",
+                  wraplength=580, justify="left").pack(anchor="w", pady=(10, 4))
+
+        f3 = ttk.LabelFrame(box, text="RTSP 地址", padding=8)
+        f3.pack(fill="x")
+        result_var = tk.StringVar()
+        ttk.Entry(f3, textvariable=result_var).pack(fill="x")
+
+        bar = ttk.Frame(box)
+        bar.pack(fill="x", pady=(12, 0))
+
+        def set_busy(busy, msg):
+            state = "disabled" if busy else "normal"
+            btn_search.configure(state=state)
+            btn_get.configure(state=state)
+            status_var.set(msg)
+
+        def do_search():
+            set_busy(True, "正在搜索局域网 ONVIF 设备（约 3 秒）…")
+            def work():
+                try:
+                    devs = onvif_discover(3.0)
+                    self.after(0, lambda: on_found(devs))
+                except Exception as e:
+                    self.after(0, lambda: on_fail("搜索失败：%s" % e))
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_found(devs):
+            set_busy(False, "发现 %d 台设备，可在 IP 下拉中选择。" % len(devs))
+            if devs:
+                ip_cb["values"] = [ip for ip, _x in devs]
+                if not ip_var.get():
+                    ip_var.set(devs[0][0])
+            else:
+                status_var.set("未发现设备：请确认电脑与摄像头同一网段，或手动填写 IP。")
+
+        def do_get():
+            ip = ip_var.get().strip()
+            if not ip:
+                messagebox.showwarning("提示", "请填写或选择设备 IP。", parent=dlg)
+                return
+            try:
+                port = int(port_var.get().strip() or "80")
+            except ValueError:
+                messagebox.showwarning("提示", "端口必须是数字（常见 80/8000/8080）。", parent=dlg)
+                return
+            set_busy(True, "正在通过 ONVIF 获取 RTSP 地址…")
+            u, p = user_var.get().strip(), pwd_var.get()
+            def work():
+                try:
+                    rtsp, model = onvif_get_stream_uri(ip, port, u, p, 8)
+                    self.after(0, lambda: on_ok(rtsp, model))
+                except Exception as e:
+                    self.after(0, lambda: on_fail(str(e)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_ok(rtsp, model):
+            set_busy(False, "获取成功%s。" % ("（%s）" % model if model else ""))
+            result_var.set(rtsp)
+            # 同步账号密码到主窗口
+            if user_var.get():
+                self.user_var.set(user_var.get())
+            if pwd_var.get():
+                self.pwd_var.set(pwd_var.get())
+
+        def on_fail(msg):
+            set_busy(False, "获取失败：%s" % msg)
+
+        def fill_and_connect():
+            rtsp = result_var.get().strip()
+            if not rtsp:
+                messagebox.showinfo("提示", "请先获取 RTSP 地址。", parent=dlg)
+                return
+            self.url_var.set(rtsp)
+            if user_var.get():
+                self.user_var.set(user_var.get())
+            if pwd_var.get():
+                self.pwd_var.set(pwd_var.get())
+            dlg.destroy()
+            self.connect()
+
+        btn_search.configure(command=do_search)
+        btn_get.configure(command=do_get)
+        ttk.Button(bar, text="填入并连接", command=fill_and_connect).pack(side="right")
+        ttk.Button(bar, text="仅填入", command=lambda: (
+            self.url_var.set(result_var.get().strip()),
+            dlg.destroy())).pack(side="right", padx=6)
+        ttk.Button(bar, text="关闭", command=dlg.destroy).pack(side="right")
+
+    def choose_dir(self):
+        d = filedialog.askdirectory(title="选择抓拍/录像保存目录",
+                                     initialdir=self.dir_var.get() or SHOT_DIR_DEFAULT)
+        if d:
+            self.dir_var.set(d)
+            self.save_dir = d
+            self._persist()
+
+    def open_dir(self):
+        d = self.dir_var.get().strip()
+        if not d:
+            return
+        try:
+            os.makedirs(d, exist_ok=True)
+            os.startfile(d)
+        except Exception as e:
+            self.log("无法打开目录：%s" % e, "err")
+
+    def _persist(self):
+        try:
+            cfg = getattr(self.app, "cfg", None)
+            if cfg is None:
+                return
+            cfg["netcam_history"] = self.history[:12]
+            cfg["netcam_save_dir"] = self.dir_var.get().strip()
+            cfg["netcam_transport"] = self.transport_var.get()
+            save_config(cfg)
+        except Exception:
+            pass
+
+    def log(self, msg, level="info"):
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        color = {"ok": "#15803d", "err": "#b91c1c", "warn": "#b45309",
+                 "dim": "#64748b"}.get(level, "#334155")
+        try:
+            self.logbox.configure(state="normal")
+            self.logbox.insert("end", "[%s] %s\n" % (ts, msg))
+            self.logbox.tag_add(level, "end-2l", "end-1l")
+            self.logbox.tag_config(level, foreground=color)
+            self.logbox.see("end")
+            self.logbox.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    # ---------------- 地址处理 ----------------
+    def _build_url(self):
+        url = self.url_var.get().strip()
+        if not url:
+            return ""
+        user = self.user_var.get().strip()
+        pwd = self.pwd_var.get().strip()
+        # 若填了账号密码且 URL 未自带凭据，则注入
+        if user and "://" in url and "@" not in url.split("://", 1)[1].split("/", 1)[0]:
+            from urllib.parse import quote
+            u = quote(user, safe="")
+            p = quote(pwd, safe="")
+            scheme, rest = url.split("://", 1)
+            url = "%s://%s:%s@%s" % (scheme, u, p, rest)
+        return url
+
+    def _apply_transport_env(self, url):
+        """在首次 import cv2 前设置 RTSP 传输方式（OpenCV/FFmpeg 读取该环境变量）。"""
+        t = self.transport_var.get()
+        if t.startswith("RTSP / TCP") or (t == self.TRANSPORTS[0] and url.lower().startswith("rtsp://")):
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+        elif t.startswith("RTSP / UDP"):
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;udp"
+        else:
+            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+
+    def _import_cv2(self):
+        try:
+            import cv2  # noqa
+            from PIL import Image, ImageTk  # noqa
+            return cv2, Image, ImageTk
+        except Exception as e:
+            self.log("缺少视频解码组件（opencv/PIL）：%s" % e, "err")
+            return None
+
+    # ---------------- 连接 / 断开 ----------------
+    def connect(self):
+        if self.running:
+            return
+        url = self._build_url()
+        if not url:
+            messagebox.showwarning("提示", "请先填写摄像头流地址（RTSP 或 HTTP）。", parent=self)
+            return
+        if "://" not in url:
+            messagebox.showwarning("提示", "地址格式不正确，应以 rtsp:// 或 http(s):// 开头。", parent=self)
+            return
+        cv2_mod = self._import_cv2()
+        if cv2_mod is None:
+            return
+        self._apply_transport_env(url)
+
+        # 历史（保存原始地址，含凭据；本地 config）
+        raw = self.url_var.get().strip()
+        if raw and raw not in self.history:
+            self.history.insert(0, raw)
+            self.history = self.history[:12]
+            self.url_cb["values"] = self.history
+        self._persist()
+
+        self.running = True
+        self.btn_conn.configure(state="disabled")
+        self.btn_disc.configure(state="normal")
+        self.btn_shot.configure(state="disabled")
+        self.btn_rec.configure(state="disabled")
+        self.status_var.set("状态：正在连接…")
+        self.log("正在连接：%s" % self._mask_url(url), "dim")
+        self.reader = threading.Thread(target=self._reader_loop,
+                                       args=(url,), daemon=True)
+        self.reader.start()
+
+    def disconnect(self):
+        if not self.running and self.cap is None:
+            return
+        self.running = False
+        self._stop_writer(finalize=True)
+        cap = self.cap
+        self.cap = None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+        self.btn_conn.configure(state="normal")
+        self.btn_disc.configure(state="disabled")
+        self.btn_shot.configure(state="disabled")
+        self.btn_rec.configure(state="disabled")
+        self.status_var.set("状态：已断开")
+        self.video.configure(image="", text="已断开\n\n可修改地址后重新连接。")
+        self.tk_img = None
+        self.log("已断开连接。", "dim")
+
+    def _mask_url(self, url):
+        try:
+            if "://" in url and "@" in url.split("://", 1)[1]:
+                scheme, rest = url.split("://", 1)
+                cred, host = rest.split("@", 1)
+                user = cred.split(":", 1)[0]
+                return "%s://%s:***@%s" % (scheme, user, host)
+        except Exception:
+            pass
+        return url
+
+    def _reader_loop(self, url):
+        cv2, _Image, _ImageTk = self._import_cv2()
+        cap = None
+        try:
+            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
+            if not cap.isOpened():
+                self.after(0, lambda: self._on_connect_failed(
+                    "无法打开视频流：请检查地址、账号密码、网络与摄像头是否在线。"))
+                return
+            self.cap = cap
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+            self.after(0, lambda: self._on_connected(w, h, fps))
+
+            fail = 0
+            while self.running:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    fail += 1
+                    if fail >= 30:
+                        self.after(0, lambda: self._on_connect_failed("读取视频流中断（连续取帧失败）。"))
+                        break
+                    time.sleep(0.05)
+                    continue
+                fail = 0
+                with self._lock:
+                    self.latest = frame
+                self._fps_n += 1
+                # 录像写入（在读取线程，避免跨线程操作 writer）
+                if self.recording and self.writer is not None:
+                    try:
+                        self.writer.write(frame)
+                    except Exception:
+                        pass
+            # 结束录像封装
+            if self._finalize_rec:
+                self._release_writer()
+        except Exception as e:
+            self.after(0, lambda: self._on_connect_failed("拉流异常：%s" % e))
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            self.cap = None
+            self.after(0, self._on_reader_exit)
+
+    def _on_connected(self, w, h, fps):
+        self.frame_w, self.frame_h = w, h
+        self.stream_fps = fps if fps and fps > 0 else 0.0
+        self.shown_frames = 0
+        self._fps_t0 = time.time()
+        self._fps_n = 0
+        self.btn_shot.configure(state="normal")
+        self.btn_rec.configure(state="normal")
+        self.status_var.set("状态：已连接 %dx%d" % (w, h))
+        self.log("连接成功：%dx%d%s。" % (
+            w, h, ("，标称 %.1f fps" % fps) if fps and fps > 0 else ""), "ok")
+
+    def _on_connect_failed(self, msg):
+        self.running = False
+        self.cap = None
+        self.btn_conn.configure(state="normal")
+        self.btn_disc.configure(state="disabled")
+        self.btn_shot.configure(state="disabled")
+        self.btn_rec.configure(state="disabled")
+        self.status_var.set("状态：连接失败")
+        self.video.configure(image="", text="连接失败\n\n请查看下方日志。")
+        self.tk_img = None
+        self.log(msg, "err")
+
+    def _on_reader_exit(self):
+        if not self.running:
+            self.btn_conn.configure(state="normal")
+            self.btn_disc.configure(state="disabled")
+            self.btn_shot.configure(state="disabled")
+            self.btn_rec.configure(state="disabled")
+
+    # ---------------- 画面刷新（UI 线程定时取最新帧） ----------------
+    def _tick(self):
+        if not self.winfo_exists():
+            return
+        try:
+            cv2, Image, ImageTk = self._import_cv2()
+            if cv2 is not None:
+                with self._lock:
+                    frame = None if self.latest is None else self.latest.copy()
+                if frame is not None:
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    img = Image.fromarray(rgb)
+                    cw = max(100, self.video.winfo_width())
+                    ch = max(100, self.video.winfo_height())
+                    iw, ih = img.size
+                    scale = min(cw / iw, ch / ih)
+                    if scale > 0:
+                        nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
+                        img = img.resize((nw, nh), Image.BILINEAR)
+                    self.tk_img = ImageTk.PhotoImage(img)
+                    self.video.configure(image=self.tk_img, text="")
+        except Exception:
+            pass
+        self.tick_job = self.after(33, self._tick)
+
+    def _stat_tick(self):
+        if not self.winfo_exists():
+            return
+        try:
+            now = time.time()
+            dt = now - self._fps_t0
+            if dt >= 1.0:
+                self.shown_frames = int(self._fps_n / dt)
+                self._fps_t0 = now
+                self._fps_n = 0
+            if self.running:
+                rec = ""
+                if self.recording:
+                    sec = int(now - self._rec_start)
+                    rec = "  ●录像 %02d:%02d" % (sec // 60, sec % 60)
+                self.status_var.set(
+                    "状态：%dx%d  实际约 %d fps%s" % (
+                        self.frame_w, self.frame_h, self.shown_frames, rec))
+        except Exception:
+            pass
+        self._stat_job = self.after(1000, self._stat_tick)
+
+    # ---------------- 抓拍 ----------------
+    def snapshot(self):
+        with self._lock:
+            frame = None if self.latest is None else self.latest.copy()
+        if frame is None:
+            messagebox.showinfo("提示", "当前没有可保存的画面，请先连接视频流。", parent=self)
+            return
+        d = self.dir_var.get().strip() or self.save_dir
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror("错误", "无法创建保存目录：%s" % e, parent=self)
+            return
+        fn = "网络摄像头_%s.jpg" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(d, fn)
+        cv2, _I, _T = self._import_cv2()
+        try:
+            # imencode + tofile 兼容中文路径（cv2.imwrite 不支持非 ASCII 路径）
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            if not ok:
+                raise RuntimeError("JPEG 编码失败")
+            buf.tofile(path)
+        except Exception as e:
+            self.log("抓拍失败：%s" % e, "err")
+            return
+        self.log("已保存抓拍：%s" % path, "ok")
+
+    # ---------------- 录像 ----------------
+    def toggle_record(self):
+        if self.recording:
+            self._stop_writer(finalize=True)
+            self.btn_rec.configure(text="● 开始录像")
+            self.log("正在封装录像文件…", "dim")
+            return
+        with self._lock:
+            frame = None if self.latest is None else self.latest.copy()
+        if frame is None:
+            messagebox.showinfo("提示", "当前没有可录制的画面，请先连接视频流。", parent=self)
+            return
+        cv2, _I, _T = self._import_cv2()
+        h, w = frame.shape[:2]
+        fps = self.stream_fps if self.stream_fps and self.stream_fps > 0 else 20.0
+        # 先写纯英文临时路径，结束后再移动到中文目标目录
+        tmp = os.path.join(tempfile.gettempdir(),
+                           "netcam_%d.mp4" % int(time.time() * 1000))
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(tmp, fourcc, fps, (w, h))
+        if not writer.isOpened():
+            writer.release()
+            messagebox.showerror("错误", "无法初始化录像编码器（mp4v）。", parent=self)
+            return
+        self.writer = writer
+        self._rec_tmp = tmp
+        self._rec_start = time.time()
+        self._finalize_rec = False
+        self.recording = True
+        self.btn_rec.configure(text="■ 停止录像")
+        self.log("开始录像（%dx%d @ %.0ffps），停止后保存到：%s" % (
+            w, h, fps, self.dir_var.get().strip() or self.save_dir), "ok")
+
+    def _stop_writer(self, finalize=True):
+        self.recording = False
+        self._finalize_rec = finalize
+        # 真正 release/move 由读取线程在写循环结束后执行，避免跨线程竞争；
+        # 若读取线程已退出，则这里直接收尾。
+        if self.reader is None or not self.reader.is_alive():
+            self._release_writer()
+
+    def _release_writer(self):
+        writer = self.writer
+        tmp = self._rec_tmp
+        self.writer = None
+        self._rec_tmp = ""
+        if writer is not None:
+            try:
+                writer.release()
+            except Exception:
+                pass
+        if tmp and os.path.isfile(tmp):
+            d = self.dir_var.get().strip() or self.save_dir
+            try:
+                os.makedirs(d, exist_ok=True)
+                fn = "网络摄像头_%s.mp4" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                dst = os.path.join(d, fn)
+                shutil.move(tmp, dst)
+                self.after(0, lambda: self.log("录像已保存：%s" % dst, "ok"))
+            except Exception as e:
+                self.after(0, lambda: self.log("录像移动失败（临时文件仍在）：%s；%s" % (tmp, e), "err"))
+        self._finalize_rec = False
+
+    # ---------------- 关闭 ----------------
+    def on_close(self):
+        try:
+            self.running = False
+            self._stop_writer(finalize=True)
+            cap = self.cap
+            if cap is not None:
+                cap.release()
+        except Exception:
+            pass
+        for job in (self.tick_job, self._stat_job):
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+        self.destroy()
+
+
+# ----------------------------------------------------------------------------
 # 无线配对码窗口（Android 11+：adb pair 配对端口 + 6 位码，成功后 connect）
 # ----------------------------------------------------------------------------
 class PairWindow(tk.Toplevel):
@@ -3416,7 +4324,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.0" % APP_NAME)
+        self.title("%s  v1.1" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _app_icon = self._load_caishen(256)
@@ -4175,10 +5083,10 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
-                 text="内置 adb（Google）与 scrcpy（Genymobile），均为 Apache-2.0 开源组件。",
-                 bg=self.C_CARD, fg=self.C_FG, wraplength=400, justify="center").pack(pady=(0, 2))
+                 text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
+                 bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
         tk.Label(win, text="本工具仅用于设备调试。",
                  bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(0, 14))
         btn_row = tk.Frame(win, bg=self.C_CARD)
@@ -4197,7 +5105,8 @@ class App(tk.Tk):
                 return f.read()
         except Exception:
             return (
-                "本软件内置 adb（Google，Apache-2.0）与 scrcpy（Genymobile，Apache-2.0）。\n"
+                "本软件内置 adb（Google，Apache-2.0）、scrcpy（Genymobile，Apache-2.0），"
+                "并使用 OpenCV（Apache-2.0）、NumPy（BSD-3-Clause）、Pillow（HPND/MIT 类）。\n"
                 "完整许可说明见 tools/开源组件许可说明.txt，或访问：\n"
                 "https://www.apache.org/licenses/LICENSE-2.0\n"
             )
@@ -5015,6 +5924,20 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
         self._cam_win = CameraWindow(self, self.adb_path, serial)
+
+    def open_netcam_window(self):
+        """网络摄像头抓取：纯电脑侧拉流，不要求连接安卓设备。"""
+        win = getattr(self, "_netcam_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.lift()
+                    win.focus_force()
+                    return
+                win.destroy()
+            except tk.TclError:
+                pass
+        self._netcam_win = NetCamWindow(self)
 
     # ---------------- WiFi 详情 + 密码 ----------------
     def show_wifi_detail(self):
