@@ -3001,6 +3001,63 @@ def onvif_imaging_set(imaging_url, video_token, settings_element, user="", pwd="
     return _onvif_soap_post(imaging_url, _onvif_envelope(inner, user, pwd), timeout)
 
 
+# ---- ONVIF 事件订阅（移动侦测报警等，通用只读能力）----
+def onvif_event_subscribe(events_url, user="", pwd="", timeout=8, duration=120):
+    """创建 PullPoint 订阅，返回订阅引用地址（后续 PullMessages 发到该地址）。"""
+    inner = (
+        '<tev:CreatePullPointSubscription '
+        'xmlns:tev="http://www.onvif.org/ver10/events/wsdl">'
+        '<tev:InitialTerminationTime>PT%dS</tev:InitialTerminationTime>'
+        '</tev:CreatePullPointSubscription>' % duration)
+    xml = _onvif_soap_post(events_url, _onvif_envelope(inner, user, pwd), timeout)
+    root = ET.fromstring(xml)
+    addr = ""
+    for e in root.iter():
+        if _onvif_localname(e.tag) == "Address" and (e.text or "").strip():
+            addr = e.text.strip()
+            break
+    if not addr:
+        raise RuntimeError("设备未返回事件订阅地址")
+    return addr
+
+
+def onvif_event_pull(sub_url, user="", pwd="", timeout=25, limit=10):
+    """长轮询拉取事件，返回 [(topic, state)]；state 为 True/False/None。"""
+    inner = (
+        '<tev:PullMessages xmlns:tev="http://www.onvif.org/ver10/events/wsdl">'
+        '<tev:Timeout>PT%dS</tev:Timeout><tev:MessageLimit>%d</tev:MessageLimit>'
+        '</tev:PullMessages>' % (timeout, limit))
+    xml = _onvif_soap_post(sub_url, _onvif_envelope(inner, user, pwd), timeout + 6)
+    root = ET.fromstring(xml)
+    out = []
+    for nm in root.iter():
+        if _onvif_localname(nm.tag) != "NotificationMessage":
+            continue
+        topic, state = "", None
+        for c in nm.iter():
+            ln = _onvif_localname(c.tag)
+            if ln == "Topic" and (c.text or "").strip():
+                topic = c.text.strip()
+            elif ln == "State" and (c.text or "").strip():
+                v = c.text.strip().lower()
+                if v in ("true", "1", "on"):
+                    state = True
+                elif v in ("false", "0", "off"):
+                    state = False
+        if topic:
+            out.append((topic, state))
+    return out
+
+
+def onvif_event_unsubscribe(sub_url, user="", pwd="", timeout=5):
+    inner = ('<tev:Unsubscribe '
+             'xmlns:tev="http://www.onvif.org/ver10/events/wsdl"/>')
+    try:
+        _onvif_soap_post(sub_url, _onvif_envelope(inner, user, pwd), timeout)
+    except Exception:
+        pass
+
+
 # ----------------------------------------------------------------------------
 # 厂商私有控制协议（HTTP Digest）：海康 ISAPI / 大华 CGI
 # 当标准 ONVIF 未开放某项能力（抗闪烁、移动侦测、追踪、回放等）时作为后备。
@@ -3100,7 +3157,7 @@ def _brand_from_info(manufacturer="", model="", ports=None, url=""):
         return "dahua"
     if "uniview" in text or "宇视" in text:
         return "uniview"
-    if "tuya" in text or "涂鸦" in text or "huachuang" in text or "hc0801" in text:
+    if "tuya" in text or "涂鸦" in text:
         return "tuya"
     if "tp-link" in text or "tapo" in text or "mercury" in text or "水星" in text:
         return "tplink"
@@ -3498,6 +3555,12 @@ class NetCamWindow(tk.Toplevel):
         self.onvif_info = None
         self._onvif_probing = False
         self._onvif_device_url = ""
+        # 移动报警事件监听
+        self.motion_listening = False
+        self.motion_sub_url = ""
+        self.motion_thread = None
+        self.motion_alert_count = 0
+        self._motion_last_ts = 0.0
 
         cfg = getattr(self.app, "cfg", {}) or {}
         self.history = [u for u in (cfg.get("netcam_history") or []) if u]
@@ -3608,8 +3671,8 @@ class NetCamWindow(tk.Toplevel):
         ttk.Label(r4, text="控制协议", foreground="#475569").pack(side="left", padx=(14, 3))
         self.proto_var = tk.StringVar(value="自动")
         self.proto_cb = ttk.Combobox(
-            r4, textvariable=self.proto_var, width=13, state="readonly",
-            values=["自动", "ONVIF", "海康ISAPI", "大华CGI", "涂鸦(需授权)"])
+            r4, textvariable=self.proto_var, width=14, state="readonly",
+            values=["自动", "ONVIF", "海康ISAPI", "大华CGI", "私有云(需授权)"])
         self.proto_cb.pack(side="left")
         self.proto_cb.bind("<<ComboboxSelected>>", self._on_proto_change)
         ttk.Label(r4, text="（自动扫描+ONVIF；夜视/闪烁/侦测按所选协议下发）",
@@ -3751,9 +3814,13 @@ class NetCamWindow(tk.Toplevel):
                 ("移动侦测", lambda: self._feat_motion(self.feat_log)),
                 ("移动追踪", lambda: self._feat_track(self.feat_log)),
                 ("TF回放", lambda: self._feat_playback(self.feat_log))):
-            tk.Button(bf, text=txt, bg="#374151", fg="#fff", activebackground="#4b5563",
-                      relief="flat", bd=0, font=("Microsoft YaHei UI", 9),
-                      cursor="hand2", command=cmd).pack(side="left", padx=3)
+            btn = tk.Button(bf, text=txt, bg="#374151", fg="#fff",
+                             activebackground="#4b5563",
+                             relief="flat", bd=0, font=("Microsoft YaHei UI", 9),
+                             cursor="hand2", command=cmd)
+            btn.pack(side="left", padx=3)
+            if txt == "移动侦测":
+                self.btn_motion = btn
         self.feat_log = tk.Text(self.feat_panel, height=7, width=52, bg="#0b1220",
                                 fg="#cbd5e1", font=("Consolas", 8), relief="flat",
                                 padx=6, pady=4)
@@ -5182,7 +5249,7 @@ class NetCamWindow(tk.Toplevel):
     def _active_proto(self):
         sel = self.proto_var.get() if hasattr(self, "proto_var") else "自动"
         mapping = {"ONVIF": "onvif", "海康ISAPI": "hikvision",
-                   "大华CGI": "dahua", "涂鸦(需授权)": "tuya"}
+                   "大华CGI": "dahua", "私有云(需授权)": "tuya"}
         if sel in mapping:
             return mapping[sel]
         info = self.onvif_info or {}
@@ -5227,7 +5294,7 @@ class NetCamWindow(tk.Toplevel):
                     msg = "当前：红外=%s；抗闪烁=%s（大华CGI）" % (
                         irv or "未知", flv or "未知")
                 else:
-                    msg = "涂鸦私有控制需授权（见“更多”面板说明）。"
+                    msg = "厂商私有云控制需授权（见“更多”面板说明）。"
                 self.after(0, lambda: status_var.set(msg))
             except Exception as e:
                 self.after(0, lambda: status_var.set("读取失败：%s" % e))
@@ -5281,8 +5348,8 @@ class NetCamWindow(tk.Toplevel):
                             raise RuntimeError(msg)
                 else:
                     raise RuntimeError(
-                        "涂鸦私有协议需要涂鸦云 AccessID/Secret 或设备 local key，"
-                        "当前未配置，无法直接下发。")
+                        "厂商私有云协议需要对应云 AccessID/Secret 或设备 local key"
+                        "（如涂鸦云），当前未配置，无法直接下发。")
                 if status:
                     self.after(0, lambda: status.set("已下发，正在刷新…"))
                 self.after(600, lambda: self._imaging_refresh(status))
@@ -5362,10 +5429,10 @@ class NetCamWindow(tk.Toplevel):
             return
         if status is None:
             status = getattr(self, "img_status_var", None)
-        # ONVIF 未声明 Flicker 时不盲目下发（涂鸦等方案常把抗闪烁放在私有协议）
+        # ONVIF 未声明 Flicker 时不盲目下发（部分方案把抗闪烁放在私有协议）
         if flicker and getattr(self, "_flicker_supported", True) is False:
             msg = ("该机型 ONVIF 未开放抗闪烁(Flicker)。可在上方“控制协议”切换为"
-                   "海康ISAPI/大华CGI 尝试，或使用摄像头官方 App（如涂鸦）设置。")
+                   "海康ISAPI/大华CGI 尝试，或使用摄像头官方 App 设置。")
             if status:
                 status.set(msg)
             self.log(msg, "warn")
@@ -5518,13 +5585,23 @@ class NetCamWindow(tk.Toplevel):
 
             threading.Thread(target=work, daemon=True).start()
             return
-        self._feat_append(
-            logbox,
-            "当前协议为 %s。ONVIF 标准只定义事件订阅与规则结构，移动侦测的"
-            "“一键开关/灵敏度/区域”各品牌差异很大；涂鸦等方案还需涂鸦云授权或 local key。\n"
-            "若为海康/大华设备，请在上方“控制协议”选择对应协议并填好账号密码，再点本按钮即可开关；"
-            "也可直接在摄像头官方 App 中设置。"
-            % ("自动/ONVIF" if proto == "onvif" else proto))
+        # 通用 ONVIF / 其他私有云：标准 ONVIF 通常只开放“接收报警事件”，
+        # 不开放远程开关/灵敏度；这里提供可落地的移动报警实时监听。
+        if self.motion_listening:
+            self._motion_stop_listen(logbox)
+            return
+        info = self.onvif_info or {}
+        ev = info.get("events_xaddr")
+        if not ev:
+            self._feat_append(
+                logbox,
+                "设备未声明 ONVIF 事件服务，无法接收移动报警。\n"
+                "移动侦测的“开关/灵敏度/区域”通常由厂商私有协议或官方 App 提供；"
+                "若为海康/大华，请在上方选择对应协议并填好账号密码后再点本按钮。")
+            return
+        u = self.user_var.get().strip()
+        p = self.pwd_var.get()
+        self._motion_start_listen(logbox, ev, u, p)
 
     def _motion_ask(self, logbox, proto_name, base, u, p, enabled):
         state = "开启" if enabled is True else ("关闭" if enabled is False else "未知")
@@ -5551,19 +5628,103 @@ class NetCamWindow(tk.Toplevel):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _motion_start_listen(self, logbox, events_url, user, pwd):
+        self.motion_listening = True
+        self.motion_alert_count = 0
+        try:
+            self.btn_motion.configure(text="■ 停止监听", bg="#dc2626")
+        except Exception:
+            pass
+        self._feat_append(
+            logbox,
+            "正在建立 ONVIF 事件订阅，监听移动报警…（仅接收设备上报，不能远程开关侦测）")
+
+        def worker():
+            sub = ""
+            fails = 0
+            while self.motion_listening:
+                try:
+                    if not sub:
+                        sub = onvif_event_subscribe(events_url, user, pwd, 120)
+                        self.motion_sub_url = sub
+                        self._feat_append_async(logbox, "事件订阅已建立，等待移动报警…")
+                    msgs = onvif_event_pull(sub, user, pwd, 25, 10)
+                    for topic, state in msgs:
+                        low = topic.lower()
+                        if "motion" in low or "cellmotion" in low:
+                            self.after(
+                                0, lambda t=topic, s=state:
+                                self._on_motion_alert(logbox, t, s))
+                except Exception as e:
+                    msg = str(e)
+                    if "ResourceUnknown" in msg or "UnknownFault" in msg or "订阅" in msg:
+                        sub = ""
+                        fails += 1
+                        if fails <= 2:
+                            self._feat_append_async(logbox, "订阅已过期，正在重建…")
+                            time.sleep(1)
+                            continue
+                    self._feat_append_async(logbox, "移动报警监听中断：%s" % msg)
+                    break
+            if sub:
+                onvif_event_unsubscribe(sub, user, pwd)
+            self.motion_sub_url = ""
+            self.after(0, self._motion_reset_btn)
+
+        self.motion_thread = threading.Thread(target=worker, daemon=True)
+        self.motion_thread.start()
+
+    def _motion_stop_listen(self, logbox):
+        self.motion_listening = False
+        sub = self.motion_sub_url
+        u = self.user_var.get().strip()
+        p = self.pwd_var.get()
+        if sub:
+            threading.Thread(
+                target=lambda: onvif_event_unsubscribe(sub, u, p),
+                daemon=True).start()
+        self.motion_sub_url = ""
+        self._motion_reset_btn()
+        self._feat_append(logbox, "已停止移动报警监听。")
+
+    def _motion_reset_btn(self):
+        try:
+            self.btn_motion.configure(text="移动侦测", bg="#374151")
+        except Exception:
+            pass
+
+    def _on_motion_alert(self, logbox, topic, state):
+        now = time.time()
+        if now - self._motion_last_ts < 1.5:
+            return
+        self._motion_last_ts = now
+        if state is False:
+            self._feat_append(logbox, "移动结束（设备上报）。")
+            return
+        self.motion_alert_count += 1
+        short = topic.split("/")[-1] if "/" in topic else topic
+        self._feat_append(
+            logbox, "⚠ 检测到移动（第 %d 次）：%s" % (self.motion_alert_count, short))
+        try:
+            self.log("摄像头移动报警：%s" % short, "err")
+        except Exception:
+            pass
+
     def _feat_track(self, logbox):
         self._feat_append(logbox,
-                          "移动追踪（自动跟踪）属于厂商智能功能，ONVIF 无统一开关。"
-                          "海康/大华可在对应协议下尝试智能跟踪接口（不同固件路径差异较大）；"
-                          "涂鸦等方案需涂鸦云授权或设备 local key。当前可先在摄像头官方 App 中开启。")
+                          "自动追踪（智能跟踪）属于厂商私有智能功能，标准 ONVIF 没有统一开关。"
+                          "本机实测 Analytics 规则写接口未开放（RuleOptionsSupported=false），"
+                          "无法通过通用协议远程开启/关闭；请在摄像头官方 App 中设置，"
+                          "或在上方“控制协议”选择海康/大华后尝试对应智能接口。")
 
     def _feat_playback(self, logbox):
         info = self.onvif_info
         if not info or not info.get("replay_xaddr"):
             self._feat_append(logbox,
-                              "设备未声明 Replay 回放服务。TF 卡录像列表通常由厂商私有接口提供："
-                              "海康可用 ISAPI ContentMgmt 搜索录像、大华可用 playback CGI；"
-                              "涂鸦需云授权。可在官方 App 中回放，或在上方切换到对应品牌协议后再试。")
+                              "设备未声明 Replay/Recording 服务，标准 ONVIF 无法读取 TF 卡录像；"
+                              "本机 RTSP 也只有实时直播轨、没有回放轨。TF 卡回放/下载通常由"
+                              "厂商私有接口或官方 App 提供：海康可在对应协议下用 ISAPI 搜索录像，"
+                              "大华可用 playback CGI，其他品牌需其私有协议或云授权。")
             return
         u, p = self.user_var.get().strip(), self.pwd_var.get()
 
@@ -5585,6 +5746,7 @@ class NetCamWindow(tk.Toplevel):
     def on_close(self):
         try:
             self.running = False
+            self.motion_listening = False
             try:
                 self._ptz_stop()
             except Exception:
@@ -6458,7 +6620,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.7.0" % APP_NAME)
+        self.title("%s  v1.7.1" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _ico = resource_path(os.path.join("assets", "财神.ico"))
@@ -7225,7 +7387,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.7.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.7.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
