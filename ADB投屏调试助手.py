@@ -3521,8 +3521,8 @@ class NetCamWindow(tk.Toplevel):
         super().__init__(master)
         self.app = master
         self.title("网络摄像头抓取（RTSP / HTTP）")
-        self.geometry("900x760")
-        self.minsize(800, 680)
+        self.geometry("1080x780")
+        self.minsize(860, 680)
         self.configure(bg="#dde5ee")
 
         self.cap = None
@@ -3561,6 +3561,18 @@ class NetCamWindow(tk.Toplevel):
         self.motion_thread = None
         self.motion_alert_count = 0
         self._motion_last_ts = 0.0
+        # 音频监听（RTSP 音频轨 -> ffmpeg 解码 -> 本地扬声器）
+        self.audio_listening = False
+        self._audio_proc = None
+        self._audio_stream = None
+        self._audio_q = None
+        self._audio_thread = None
+        # ADB 按住对讲（借主板上的涂鸦 App 完成双向语音，音频走厂商 P2P/云）
+        self.talking = False
+        self._talk_token = 0
+        self._talk_down_ev = None
+        self._talk_xy = None
+        self._talk_coord_ts = 0.0
 
         cfg = getattr(self.app, "cfg", {}) or {}
         self.history = [u for u in (cfg.get("netcam_history") or []) if u]
@@ -3606,6 +3618,7 @@ class NetCamWindow(tk.Toplevel):
                                    width=30, state="readonly")
         self.dev_cb.pack(side="left", padx=(4, 6))
         self.dev_cb.bind("<<ComboboxSelected>>", lambda e: self._on_device_pick())
+        self.dev_cb.bind("<Button-3>", self._on_dev_cb_right)
         ttk.Button(r0, text="连接", command=self.connect_selected_device).pack(side="left")
         ttk.Button(r0, text="保存当前", command=self.save_current_device).pack(
             side="left", padx=4)
@@ -3722,10 +3735,15 @@ class NetCamWindow(tk.Toplevel):
         self.btn_ptz = mkbtn(bottom, "🎥 云台", self.toggle_ptz_panel)
         self.btn_night = mkbtn(bottom, "🌙 夜视", self.toggle_night_panel)
         self.btn_flicker = mkbtn(bottom, "⚡ 闪烁", self.toggle_flicker_panel)
+        self.btn_audio = mkbtn(bottom, "🔊 监听", self.toggle_audio)
+        self.btn_talk = mkbtn(bottom, "🎤 按住对讲", lambda: None)
+        self.btn_talk.bind("<ButtonPress-1>", self._talk_press)
+        self.btn_talk.bind("<ButtonRelease-1>", self._talk_release)
+        self.btn_talk.bind("<Leave>", self._talk_release)
         self.btn_feat = mkbtn(bottom, "🛠 更多", self.toggle_feat_panel)
         for b in (self.btn_shot, self.btn_rec, self.btn_rot, self.btn_zin,
                   self.btn_zout, self.btn_fit, self.btn_ptz, self.btn_night,
-                  self.btn_flicker, self.btn_feat):
+                  self.btn_flicker, self.btn_audio, self.btn_talk, self.btn_feat):
             b.pack(side="left", padx=3)
             b.configure(state="disabled")
 
@@ -4440,6 +4458,137 @@ class NetCamWindow(tk.Toplevel):
         self._cur_dev_name = ""
         self.log("已删除通道：%s" % self._device_label(d), "dim")
 
+    def _rename_device(self, idx, parent=None):
+        if not (0 <= idx < len(self.devices)):
+            return
+        d = self.devices[idx]
+        old = (d.get("name") or "").strip() or self._ip_from_url(d.get("url", ""))
+        name = simpledialog.askstring(
+            "重命名摄像头", "新名称（如：门口、车间1、后院）：",
+            initialvalue=old, parent=parent or self)
+        if name is None:
+            return
+        name = name.strip()
+        if not name:
+            messagebox.showwarning("提示", "名称不能为空。", parent=parent or self)
+            return
+        d["name"] = name
+        self._persist_devices()
+        if self._cur_dev_idx == idx:
+            self._cur_dev_name = name
+        self._refresh_dev_cb(idx)
+        self.log("通道已重命名为「%s」。" % name, "ok")
+
+    def _change_device_dir(self, idx, parent=None):
+        if not (0 <= idx < len(self.devices)):
+            return
+        d = self.devices[idx]
+        cur = d.get("dir", "") or self.save_dir or SHOT_DIR_DEFAULT
+        title = "选择「%s」的录像/抓拍保存目录" % (
+            d.get("name") or d.get("ip") or "摄像头")
+        p = filedialog.askdirectory(title=title, initialdir=cur,
+                                     parent=parent or self)
+        if not p:
+            return
+        d["dir"] = p
+        self._persist_devices()
+        if self._cur_dev_idx == idx:
+            self.dir_var.set(p)
+            self.save_dir = p
+        self._refresh_dev_cb(idx)
+        self.log("通道「%s」的录像目录已改为：%s" % (
+            d.get("name") or d.get("ip") or "摄像头", p), "ok")
+
+    def _edit_device_full(self, idx, parent=None, after=None):
+        if not (0 <= idx < len(self.devices)):
+            return
+        data = self._edit_device_dialog(self.devices[idx])
+        if not data:
+            return
+        self._upsert_device(
+            data["name"], data["url"], data["user"], data["pwd"],
+            data["dir"], data["onvif"], data["ip"],
+            select=False, update_idx=idx)
+        self._refresh_dev_cb(idx)
+        if after:
+            after()
+
+    def _delete_device_idx(self, idx, parent=None, after=None):
+        if not (0 <= idx < len(self.devices)):
+            return
+        d = self.devices[idx]
+        if not messagebox.askyesno(
+                "确认删除",
+                "确定删除通道「%s」吗？\n（仅删除本机保存的连接信息，不会删除录像文件）"
+                % self._device_label(d), parent=parent or self):
+            return
+        del self.devices[idx]
+        self._persist_devices()
+        if self._cur_dev_idx == idx:
+            self._cur_dev_idx = -1
+            self._cur_dev_name = ""
+        elif self._cur_dev_idx > idx:
+            self._cur_dev_idx -= 1
+        self._refresh_dev_cb()
+        if after:
+            after()
+
+    def _connect_device_idx(self, idx):
+        if not (0 <= idx < len(self.devices)):
+            return
+        self._load_device(idx)
+        self.connect()
+
+    def _device_context_menu(self, idx, parent, after=None, on_connect=None):
+        """通道右键菜单：重命名 / 改录像目录 / 编辑 / 连接 / 删除。
+        after：增删改后刷新外部列表（如管理窗口表格）；on_connect：
+        自定义连接动作（管理窗口需先关闭自身）。"""
+        if not (0 <= idx < len(self.devices)):
+            return None
+
+        def wrap(fn):
+            def w():
+                fn()
+                if after:
+                    after()
+            return w
+
+        menu = tk.Menu(parent, tearoff=0)
+        menu.add_command(
+            label="✏️ 重命名",
+            command=wrap(lambda: self._rename_device(idx, parent)))
+        menu.add_command(
+            label="📁 修改录像保存目录",
+            command=wrap(lambda: self._change_device_dir(idx, parent)))
+        menu.add_separator()
+        menu.add_command(
+            label="编辑全部信息…",
+            command=wrap(lambda: self._edit_device_full(idx, parent)))
+        menu.add_command(
+            label="连接此通道",
+            command=lambda: (on_connect() if on_connect
+                            else self._connect_device_idx(idx)))
+        menu.add_separator()
+        menu.add_command(
+            label="删除此通道",
+            command=wrap(lambda: self._delete_device_idx(idx, parent)))
+        return menu
+
+    def _on_dev_cb_right(self, event):
+        idx = self.dev_cb.current()
+        if idx < 0:
+            messagebox.showinfo(
+                "提示", "请先在“我的摄像头”下拉中选择要操作的通道，再点右键。",
+                parent=self)
+            return
+        menu = self._device_context_menu(idx, self)
+        if menu is None:
+            return
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
     def _persist_devices(self):
         try:
             cfg = getattr(self.app, "cfg", None)
@@ -4464,7 +4613,7 @@ class NetCamWindow(tk.Toplevel):
         dlg.transient(self)
 
         ttk.Label(dlg,
-                  text="共 %d 路摄像头；双击可直接连接。每路可单独设置录像/抓拍保存目录。"
+                  text="共 %d 路摄像头；双击可直接连接，右键可重命名或修改录像目录。"
                        % len(self.devices),
                   foreground="#475569").pack(anchor="w", padx=14, pady=(12, 6))
 
@@ -4543,6 +4692,23 @@ class NetCamWindow(tk.Toplevel):
             self.connect()
 
         tree.bind("<Double-1>", lambda _e: connect())
+
+        def on_tree_right(event):
+            row = tree.identify_row(event.y)
+            if not row:
+                return
+            tree.selection_set(row)
+            tree.focus(row)
+            try:
+                i = int(row)
+            except Exception:
+                return
+            menu = self._device_context_menu(
+                i, dlg, after=render, on_connect=connect)
+            if menu is not None:
+                menu.tk_popup(event.x_root, event.y_root)
+
+        tree.bind("<Button-3>", on_tree_right)
 
         bar = ttk.Frame(dlg)
         bar.pack(fill="x", padx=14, pady=(0, 12))
@@ -4760,7 +4926,8 @@ class NetCamWindow(tk.Toplevel):
         self.btn_shot.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
         for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
-                  self.btn_ptz, self.btn_night, self.btn_flicker, self.btn_feat):
+                  self.btn_ptz, self.btn_night, self.btn_flicker,
+                  self.btn_audio, self.btn_talk, self.btn_feat):
             b.configure(state="disabled")
         self.status_var.set("状态：已断开")
         self.video.configure(image="", text="已断开\n\n可修改地址后重新连接。")
@@ -4844,7 +5011,8 @@ class NetCamWindow(tk.Toplevel):
         self.btn_shot.configure(state="normal")
         self.btn_rec.configure(state="normal")
         for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
-                  self.btn_ptz, self.btn_night, self.btn_flicker, self.btn_feat):
+                  self.btn_ptz, self.btn_night, self.btn_flicker,
+                  self.btn_audio, self.btn_talk, self.btn_feat):
             b.configure(state="normal")
         self.status_var.set("状态：已连接 %dx%d" % (w, h))
         self.log("连接成功：%dx%d%s。" % (
@@ -4880,7 +5048,8 @@ class NetCamWindow(tk.Toplevel):
         self.btn_shot.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
         for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
-                  self.btn_ptz, self.btn_night, self.btn_flicker, self.btn_feat):
+                  self.btn_ptz, self.btn_night, self.btn_flicker,
+                  self.btn_audio, self.btn_talk, self.btn_feat):
             b.configure(state="disabled")
         self.status_var.set("状态：连接失败")
         self.video.configure(image="", text="连接失败\n\n请查看下方日志中的原因与解决提示。")
@@ -5475,7 +5644,9 @@ class NetCamWindow(tk.Toplevel):
             self._feat_inited = True
             self._feat_append(
                 self.feat_log,
-                "移动侦测/自动追踪/TF回放因厂商协议差异大，先做标准 ONVIF 探测。")
+                "夜视/移动报警监听/云台/录像拍照/音频监听已可用；"
+                "移动追踪、TF回放、抗闪烁等若标准ONVIF不支持，"
+                "请切换海康/大华协议或使用官方App。")
             info = self.onvif_info or {}
             if info:
                 self._feat_append(
@@ -5742,11 +5913,298 @@ class NetCamWindow(tk.Toplevel):
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---------------- 音频监听 / ADB 按住对讲 ----------------
+    def _audio_rtsp_url(self):
+        url = getattr(self, "_last_url", "") or ""
+        if not url or "://" not in url:
+            url = self._build_url()
+        return url
+
+    def toggle_audio(self):
+        if self.audio_listening:
+            self._audio_stop()
+            return
+        url = self._audio_rtsp_url()
+        if not url or "://" not in url:
+            messagebox.showinfo("提示", "请先连接摄像头视频流，再开启监听。",
+                                parent=self)
+            return
+        self._audio_start(url)
+
+    def _audio_start(self, url):
+        try:
+            import queue as _queue
+            import subprocess as _sp
+            import numpy as _np
+            import sounddevice as _sd
+            import imageio_ffmpeg
+        except Exception as e:
+            messagebox.showerror("无法开启监听", "缺少音频组件：%s" % e,
+                                 parent=self)
+            return
+        try:
+            ff = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception as e:
+            messagebox.showerror("无法开启监听", "未找到 ffmpeg：%s" % e,
+                                 parent=self)
+            return
+        self._audio_q = _queue.Queue(maxsize=64)
+        self.audio_listening = True
+        self.btn_audio.configure(text="🔊 监听中", bg="#16a34a")
+        self.log("正在建立音频监听（RTSP 音频轨）…", "dim")
+
+        def reader():
+            proc = None
+            try:
+                cmd = [ff, "-rtsp_transport", "tcp", "-i", url,
+                       "-vn", "-ac", "1", "-ar", "16000",
+                       "-f", "s16le", "-acodec", "pcm_s16le", "-"]
+                proc = _sp.Popen(
+                    cmd, stdout=_sp.PIPE, stderr=_sp.DEVNULL,
+                    creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+                self._audio_proc = proc
+                while self.audio_listening:
+                    chunk = proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    try:
+                        self._audio_q.put(chunk, timeout=0.2)
+                    except Exception:
+                        try:
+                            self._audio_q.get_nowait()
+                            self._audio_q.put_nowait(chunk)
+                        except Exception:
+                            pass
+            except Exception as e:
+                self.after(0, lambda: self.log("音频读取失败：%s" % e, "err"))
+            finally:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                self.after(0, self._audio_on_exit)
+
+        def callback(outdata, frames, time_info, status):
+            need = frames * 2
+            buf = b""
+            while len(buf) < need:
+                try:
+                    buf += self._audio_q.get_nowait()
+                except Exception:
+                    break
+            if len(buf) < need:
+                buf = buf.ljust(need, b"\x00")
+            try:
+                outdata[:] = _np.frombuffer(buf[:need], dtype=_np.int16)
+            except Exception:
+                outdata[:] = 0
+
+        try:
+            self._audio_stream = _sd.RawOutputStream(
+                samplerate=16000, channels=1, dtype="int16",
+                blocksize=320, callback=callback)
+            self._audio_stream.start()
+        except Exception as e:
+            self.audio_listening = False
+            self.btn_audio.configure(text="🔊 监听", bg="#374151")
+            messagebox.showerror("无法播放声音",
+                                 "音频输出设备打开失败：%s" % e, parent=self)
+            return
+        self._audio_thread = threading.Thread(target=reader, daemon=True)
+        self._audio_thread.start()
+        self.log("音频监听已开启（仅收听摄像头声音；双向说话请用“按住对讲”）。",
+                 "ok")
+
+    def _audio_on_exit(self):
+        self.audio_listening = False
+        try:
+            self.btn_audio.configure(text="🔊 监听", bg="#374151")
+        except Exception:
+            pass
+
+    def _audio_stop(self):
+        self.audio_listening = False
+        proc = self._audio_proc
+        self._audio_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        st = self._audio_stream
+        self._audio_stream = None
+        if st is not None:
+            try:
+                st.stop()
+                st.close()
+            except Exception:
+                pass
+        try:
+            self.btn_audio.configure(text="🔊 监听", bg="#374151")
+        except Exception:
+            pass
+        self.log("已停止音频监听。", "dim")
+
+    def _adb_for_talk(self):
+        adb = getattr(self.app, "adb_path", "") or ""
+        ser = ""
+        try:
+            ser = self.app.current_serial() or ""
+        except Exception:
+            ser = ""
+        return adb, ser
+
+    def _adb_shell(self, adb, ser, cmd, timeout=8):
+        import subprocess as _sp
+        try:
+            p = _sp.run([adb, "-s", ser, "shell", cmd],
+                        capture_output=True, text=True, timeout=timeout,
+                        creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+            return p.returncode, p.stdout or "", p.stderr or ""
+        except Exception as e:
+            return -1, "", str(e)
+
+    def _talk_press(self, event=None):
+        if self.talking:
+            return
+        adb, ser = self._adb_for_talk()
+        if not adb or not os.path.isfile(adb) or not ser:
+            messagebox.showwarning(
+                "无法对讲",
+                "未检测到已连接的安卓主板（ADB）。\n\n"
+                "请先在主界面连接主板，并在主板的涂鸦 App 中打开该摄像头预览，"
+                "再按住本按钮说话。", parent=self)
+            return
+        self.talking = True
+        self._talk_token += 1
+        token = self._talk_token
+        self._talk_down_ev = threading.Event()
+        try:
+            self.btn_talk.configure(text="🎤 松开结束", bg="#dc2626")
+        except Exception:
+            pass
+        self.log("正在通过主板涂鸦 App 建立对讲…", "dim")
+        threading.Thread(target=self._talk_down_worker,
+                         args=(adb, ser, token), daemon=True).start()
+
+    def _talk_down_worker(self, adb, ser, token):
+        try:
+            rc, out, _err = self._adb_shell(
+                adb, ser, "dumpsys window | grep mCurrentFocus", 6)
+            if "TRCTSmartCameraPanelActivity" not in (out or ""):
+                self.after(0, lambda: self._talk_fail(
+                    "主板当前不在摄像头预览页，请先在涂鸦 App 打开该摄像头画面。"))
+                return
+            xy = self._resolve_talk_xy(adb, ser)
+            if token != self._talk_token or not self.talking:
+                return
+            x, y = xy
+            rc, _out, err = self._adb_shell(
+                adb, ser, "input motionevent DOWN %d %d" % (x, y), 8)
+            if rc != 0:
+                self.after(0, lambda: self._talk_fail(
+                    "模拟按下失败：%s" % (err or "未知错误")))
+                return
+            self.after(0, lambda: self.log("对讲中：松开按钮结束。", "ok"))
+        finally:
+            if self._talk_down_ev is not None:
+                self._talk_down_ev.set()
+
+    def _talk_release(self, event=None):
+        if not self.talking:
+            return
+        self.talking = False
+        self._talk_token += 1
+        ev = self._talk_down_ev
+        try:
+            self.btn_talk.configure(text="🎤 按住对讲", bg="#374151")
+        except Exception:
+            pass
+        adb, ser = self._adb_for_talk()
+        if adb and ser:
+            threading.Thread(target=self._talk_up_worker,
+                             args=(adb, ser, ev), daemon=True).start()
+        self.log("结束对讲。", "dim")
+
+    def _talk_up_worker(self, adb, ser, ev):
+        if ev is not None:
+            ev.wait(timeout=3)
+        try:
+            xy = self._talk_xy or (960, 689)
+            self._adb_shell(
+                adb, ser, "input motionevent UP %d %d" % xy, 8)
+        except Exception:
+            pass
+
+    def _talk_fail(self, msg):
+        self.talking = False
+        self._talk_token += 1
+        try:
+            self.btn_talk.configure(text="🎤 按住对讲", bg="#374151")
+        except Exception:
+            pass
+        self.log(msg, "err")
+        try:
+            messagebox.showwarning("对讲失败", msg, parent=self)
+        except Exception:
+            pass
+
+    def _resolve_talk_xy(self, adb, ser):
+        # 30 秒内复用坐标；优先用 uiautomator 定位涂鸦“按住说话”按钮
+        import re as _re
+        now = time.time()
+        if self._talk_xy and now - self._talk_coord_ts < 30:
+            return self._talk_xy
+        xy = (960, 689)  # 1920x1024 实测热区
+        try:
+            self._adb_shell(
+                adb, ser,
+                "uiautomator dump /data/local/tmp/.talk_ui.xml", 10)
+            _rc, xml, _e = self._adb_shell(
+                adb, ser, "cat /data/local/tmp/.talk_ui.xml", 8)
+            if xml and "tuya_ipc_talk" in xml:
+                import xml.etree.ElementTree as _ET
+                root = _ET.fromstring(xml)
+                for node in root.iter("node"):
+                    desc = node.get("content-desc") or ""
+                    if desc.startswith("tuya_ipc_talk"):
+                        b = node.get("bounds") or ""
+                        m = _re.search(
+                            r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", b)
+                        if m:
+                            x1, y1, x2, y2 = map(int, m.groups())
+                            xy = ((x1 + x2) // 2, (y1 + y2) // 2)
+                            break
+        except Exception:
+            pass
+        self._talk_xy = xy
+        self._talk_coord_ts = now
+        return xy
+
     # ---------------- 关闭 ----------------
     def on_close(self):
         try:
             self.running = False
             self.motion_listening = False
+            try:
+                if self.audio_listening:
+                    self._audio_stop()
+            except Exception:
+                pass
+            try:
+                if self.talking:
+                    self.talking = False
+                    _adb, _ser = self._adb_for_talk()
+                    if _adb and _ser:
+                        _xy = self._talk_xy or (960, 689)
+                        threading.Thread(
+                            target=lambda: self._adb_shell(
+                                _adb, _ser,
+                                "input motionevent UP %d %d" % _xy),
+                            daemon=True).start()
+            except Exception:
+                pass
             try:
                 self._ptz_stop()
             except Exception:
@@ -6620,7 +7078,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.7.1" % APP_NAME)
+        self.title("%s  v1.8.0" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _ico = resource_path(os.path.join("assets", "财神.ico"))
@@ -7387,7 +7845,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.7.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.8.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
