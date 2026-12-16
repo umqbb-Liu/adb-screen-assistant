@@ -2588,14 +2588,51 @@ def _onvif_find_all(root, name):
     return [e for e in root.iter() if _onvif_localname(e.tag) == name]
 
 
+def _onvif_fault_text(xml):
+    """从 SOAP Fault 中提取可读的错误原因（含常见错误的中文解释）。"""
+    if not xml:
+        return ""
+    try:
+        root = ET.fromstring(xml)
+        vals = []
+        for e in root.iter():
+            ln = _onvif_localname(e.tag)
+            if ln in ("Text", "Value") and (e.text or "").strip():
+                vals.append(e.text.strip())
+        text = " ".join(vals)
+    except Exception:
+        text = re.sub(r"<[^>]+>", " ", xml)
+        text = re.sub(r"\s+", " ", text).strip()
+    low = text.lower()
+    if "nosource" in low or "does not exist" in low:
+        return "视频源 token 不存在（设备固件差异，已尝试 SourceToken）"
+    if "notauthorized" in low or "unauthorized" in low or "security" in low or "auth" in low:
+        return "账号密码错误、无该功能权限，或设备要求先在官方 App 开启 ONVIF"
+    if "actionnotsupported" in low or "not supported" in low:
+        return "该设备/固件不支持此 ONVIF 操作"
+    if "invalidargval" in low or "invalid argument" in low:
+        return "参数被设备拒绝（可能不支持该取值）"
+    return text[:300]
+
+
 def _onvif_soap_post(url, body, timeout=8):
     import urllib.request
+    import urllib.error
     data = body.encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/soap+xml; charset=utf-8")
     req.add_header("Content-Length", str(len(data)))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "ignore")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "ignore")
+        except Exception:
+            pass
+        msg = _onvif_fault_text(detail) or ("HTTP %s %s" % (e.code, e.reason))
+        raise RuntimeError(msg)
 
 
 def _onvif_security_header(user, pwd):
@@ -2858,12 +2895,34 @@ def onvif_probe(device_url, user="", pwd="", timeout=6):
                     for c in e.iter():
                         ln = _onvif_localname(c.tag)
                         if ln == "VideoSourceConfiguration" and c.get("token"):
-                            out["video_source_token"] = c.get("token")
+                            cfg_tok = c.get("token")
+                            # 成像接口需要物理视频源 token：优先 SourceToken，
+                            # 部分固件 SourceToken 与配置 token 相同。
+                            src_tok = ""
+                            for sub in c.iter():
+                                if _onvif_localname(sub.tag) == "SourceToken" and (sub.text or "").strip():
+                                    src_tok = sub.text.strip()
+                                    break
+                            out["video_source_token"] = src_tok or cfg_tok
                         elif ln == "PTZConfiguration" and c.get("token"):
                             out["ptz_token"] = c.get("token")
                     break
         except Exception:
             pass
+
+        # 兜底：部分固件 Profile 里没有 SourceToken，用 GetVideoSources 取物理源
+        if not out["video_source_token"]:
+            try:
+                vs_xml = _onvif_soap_post(
+                    media_url,
+                    _onvif_envelope("<trt:GetVideoSources/>", user, pwd), timeout)
+                vr = ET.fromstring(vs_xml)
+                for ve in vr.iter():
+                    if _onvif_localname(ve.tag) == "VideoSource" and ve.get("token"):
+                        out["video_source_token"] = ve.get("token")
+                        break
+            except Exception:
+                pass
     return out
 
 
@@ -2891,9 +2950,9 @@ def onvif_ptz_stop(ptz_url, profile_token, user="", pwd="", timeout=4):
 
 def onvif_imaging_get(imaging_url, video_token, user="", pwd="", timeout=5):
     inner = (
-        '<trt:GetImagingSettings>'
-        '<trt:VideoSourceToken>%s</trt:VideoSourceToken>'
-        '</trt:GetImagingSettings>' % video_token)
+        '<timg:GetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl">'
+        '<timg:VideoSourceToken>%s</timg:VideoSourceToken>'
+        '</timg:GetImagingSettings>' % video_token)
     xml = _onvif_soap_post(imaging_url, _onvif_envelope(inner, user, pwd), timeout)
     root = ET.fromstring(xml)
     return _onvif_find_first(root, "ImagingSettings")
@@ -2934,12 +2993,208 @@ def imaging_apply(settings, ircut=None, flicker=None):
 def onvif_imaging_set(imaging_url, video_token, settings_element, user="", pwd="", timeout=5):
     body_xml = ET.tostring(settings_element, encoding="unicode")
     inner = (
-        '<trt:SetImagingSettings>'
-        '<trt:VideoSourceToken>%s</trt:VideoSourceToken>'
+        '<timg:SetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl">'
+        '<timg:VideoSourceToken>%s</timg:VideoSourceToken>'
         '%s'
-        '<trt:ForcePersistence>true</trt:ForcePersistence>'
-        '</trt:SetImagingSettings>' % (video_token, body_xml))
+        '<timg:ForcePersistence>true</timg:ForcePersistence>'
+        '</timg:SetImagingSettings>' % (video_token, body_xml))
     return _onvif_soap_post(imaging_url, _onvif_envelope(inner, user, pwd), timeout)
+
+
+# ----------------------------------------------------------------------------
+# 厂商私有控制协议（HTTP Digest）：海康 ISAPI / 大华 CGI
+# 当标准 ONVIF 未开放某项能力（抗闪烁、移动侦测、追踪、回放等）时作为后备。
+# 策略：先 GET 原配置，按本地名匹配字段并只改目标值，再原样 PUT/SET 写回；
+# 不同固件字段/路径有差异，找不到字段时明确返回“不支持/需适配”，不伪造成功。
+# ----------------------------------------------------------------------------
+
+def _digest_uri(url):
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    return u.path + (("?" + u.query) if u.query else "")
+
+
+def http_digest_request(method, url, user="", pwd="", body=None,
+                        ctype="application/xml", timeout=6):
+    """带 Digest 认证的 HTTP 请求；遇到 401 按 WWW-Authenticate 重试一次。
+    返回 (status, text, headers)。"""
+    import urllib.request
+    import urllib.error
+    import hashlib
+    import os as _os
+    from urllib.parse import urlparse
+
+    def _once(auth=None):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        req = urllib.request.Request(url, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", ctype)
+        if auth:
+            req.add_header("Authorization", auth)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read().decode("utf-8", "ignore"), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            try:
+                txt = e.read().decode("utf-8", "ignore")
+            except Exception:
+                txt = ""
+            return e.code, txt, dict(e.headers)
+
+    st, txt, hdr = _once()
+    if st == 401 and user:
+        chal = hdr.get("WWW-Authenticate") or hdr.get("Www-Authenticate") or ""
+        if "digest" in chal.lower():
+            params = dict(re.findall(r'(\w+)="([^"]*)"', chal))
+            realm = params.get("realm", "")
+            nonce = params.get("nonce", "")
+            qop = (params.get("qop", "") or "").lower()
+            opaque = params.get("opaque", "")
+            nc = "00000001"
+            cnonce = hashlib.md5(_os.urandom(16)).hexdigest()
+            ha1 = hashlib.md5(("%s:%s:%s" % (user, realm, pwd or "")).encode()).hexdigest()
+            ha2 = hashlib.md5(("%s:%s" % (method, _digest_uri(url))).encode()).hexdigest()
+            if "auth" in qop:
+                resp = hashlib.md5(
+                    ("%s:%s:%s:%s:%s:%s" % (ha1, nonce, nc, cnonce, "auth", ha2)
+                     ).encode()).hexdigest()
+                auth = ('Digest username="%s", realm="%s", nonce="%s", uri="%s", '
+                        'qop=auth, nc=%s, cnonce="%s", response="%s"%s'
+                        % (user, realm, nonce, _digest_uri(url), nc, cnonce, resp,
+                           (', opaque="%s"' % opaque) if opaque else ""))
+            else:
+                resp = hashlib.md5(
+                    ("%s:%s:%s" % (ha1, nonce, ha2)).encode()).hexdigest()
+                auth = ('Digest username="%s", realm="%s", nonce="%s", uri="%s", '
+                        'response="%s"%s'
+                        % (user, realm, nonce, _digest_uri(url), resp,
+                           (', opaque="%s"' % opaque) if opaque else ""))
+            st, txt, hdr = _once(auth)
+    return st, txt, hdr
+
+
+def _xml_find_local(root, names):
+    names = set(names)
+    for e in root.iter():
+        if _onvif_localname(e.tag) in names:
+            return e
+    return None
+
+
+def _xml_set_named(root, names, value):
+    """在 root 内找第一个命中的叶子元素并写值；返回是否找到。"""
+    el = _xml_find_local(root, names)
+    if el is None:
+        return False
+    el.text = value
+    return True
+
+
+def _brand_from_info(manufacturer="", model="", ports=None, url=""):
+    """按厂家/型号/端口/RTSP 路径推断控制协议。"""
+    text = " ".join([manufacturer or "", model or "", url or ""]).lower()
+    ports = ports or {}
+    if "hikvision" in text or "海康" in text or 8000 in ports:
+        return "hikvision"
+    if "dahua" in text or "大华" in text or 37777 in ports:
+        return "dahua"
+    if "uniview" in text or "宇视" in text:
+        return "uniview"
+    if "tuya" in text or "涂鸦" in text or "huachuang" in text or "hc0801" in text:
+        return "tuya"
+    if "tp-link" in text or "tapo" in text or "mercury" in text or "水星" in text:
+        return "tplink"
+    return "onvif"
+
+
+# ---- 海康 ISAPI ----
+def hik_get_image(base, user, pwd, channel=1):
+    url = "%s/ISAPI/Image/channels/%d" % (base.rstrip("/"), channel)
+    st, txt, _h = http_digest_request("GET", url, user, pwd)
+    if st != 200:
+        return None, "HTTP %s" % st
+    try:
+        return ET.fromstring(txt), txt
+    except Exception:
+        return None, "返回不是 XML"
+
+
+def hik_set_image_field(base, user, pwd, field_names, value, channel=1):
+    root, raw = hik_get_image(base, user, pwd, channel)
+    if root is None:
+        return False, raw
+    if not _xml_set_named(root, field_names, value):
+        return False, "图像配置中未找到字段：%s（固件可能不支持）" % "、".join(field_names)
+    body = ET.tostring(root, encoding="unicode")
+    url = "%s/ISAPI/Image/channels/%d" % (base.rstrip("/"), channel)
+    st, txt, _h = http_digest_request("PUT", url, user, pwd, body, "application/xml")
+    if st == 200:
+        return True, "已下发"
+    return False, "HTTP %s %s" % (st, txt[:160])
+
+
+def hik_set_motion(base, user, pwd, enable, channel=1):
+    """海康移动侦测：优先 motionDetection，失败再试 Smart/FieldDetection。"""
+    targets = [
+        ("/ISAPI/System/Video/inputs/channels/%d/motionDetection" % channel,
+         ("enabled", "Enabled")),
+        ("/ISAPI/Smart/FieldDetection/%d" % channel, ("enabled", "Enabled")),
+    ]
+    last = "未找到移动侦测配置接口"
+    for path, names in targets:
+        url = base.rstrip("/") + path
+        st, txt, _h = http_digest_request("GET", url, user, pwd)
+        if st != 200:
+            last = "HTTP %s" % st
+            continue
+        try:
+            root = ET.fromstring(txt)
+        except Exception:
+            last = "返回不是 XML"
+            continue
+        if not _xml_set_named(root, names, "true" if enable else "false"):
+            last = "未找到 enabled 开关"
+            continue
+        body = ET.tostring(root, encoding="unicode")
+        st2, txt2, _h2 = http_digest_request("PUT", url, user, pwd, body, "application/xml")
+        if st2 == 200:
+            return True, "移动侦测已%s" % ("开启" if enable else "关闭")
+        last = "HTTP %s %s" % (st2, txt2[:120])
+    return False, last
+
+
+# ---- 大华 CGI（key=value 文本协议）----
+def dahua_get_config(base, user, pwd, name):
+    url = "%s/cgi-bin/configManager.cgi?action=getConfig&name=%s" % (
+        base.rstrip("/"), name)
+    st, txt, _h = http_digest_request("GET", url, user, pwd)
+    return st, txt
+
+
+def dahua_set_config(base, user, pwd, key, value):
+    from urllib.parse import quote
+    url = ("%s/cgi-bin/configManager.cgi?action=setConfig&%s=%s"
+           % (base.rstrip("/"), quote(key, safe="[]._"), quote(str(value), safe="")))
+    st, txt, _h = http_digest_request("GET", url, user, pwd)
+    if st == 200 and ("OK" in txt or "ok" in txt):
+        return True, "已下发"
+    return False, "HTTP %s %s" % (st, txt[:160])
+
+
+def dahua_find_key(cfg_text, prefixes):
+    """在 getConfig 文本里找目标 key（兼容 table. 等前缀），返回 (key, value)。"""
+    for line in cfg_text.splitlines():
+        line = line.strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        kl = k.lower()
+        for pre in prefixes:
+            pl = pre.lower()
+            if kl == pl or kl.endswith("." + pl) or kl.endswith(pl):
+                return k, v.strip()
+    return None, None
 
 
 # ----------------------------------------------------------------------------
@@ -3350,7 +3605,14 @@ class NetCamWindow(tk.Toplevel):
                    command=self.open_lan_scan).pack(side="left")
         ttk.Button(r4, text="🔍 ONVIF 手动获取",
                    command=self.open_onvif_dialog).pack(side="left", padx=(6, 0))
-        ttk.Label(r4, text="（自动扫描端口+ONVIF；也可手动填 IP，画面均在本窗口显示）",
+        ttk.Label(r4, text="控制协议", foreground="#475569").pack(side="left", padx=(14, 3))
+        self.proto_var = tk.StringVar(value="自动")
+        self.proto_cb = ttk.Combobox(
+            r4, textvariable=self.proto_var, width=13, state="readonly",
+            values=["自动", "ONVIF", "海康ISAPI", "大华CGI", "涂鸦(需授权)"])
+        self.proto_cb.pack(side="left")
+        self.proto_cb.bind("<<ComboboxSelected>>", self._on_proto_change)
+        ttk.Label(r4, text="（自动扫描+ONVIF；夜视/闪烁/侦测按所选协议下发）",
                   foreground="#94a3b8").pack(side="left", padx=8)
 
         # 视频区（控制全部悬浮在画面上，不弹独立窗口）
@@ -4911,6 +5173,125 @@ class NetCamWindow(tk.Toplevel):
         threading.Thread(target=work, daemon=True).start()
 
     # ---------------- 夜视 / 抗闪烁 ----------------
+    def _on_proto_change(self, _evt=None):
+        name = self.proto_var.get()
+        self.log("控制协议切换为：%s。" % name, "dim")
+        if self.onvif_info and hasattr(self, "img_status_var"):
+            self._imaging_refresh(self.img_status_var)
+
+    def _active_proto(self):
+        sel = self.proto_var.get() if hasattr(self, "proto_var") else "自动"
+        mapping = {"ONVIF": "onvif", "海康ISAPI": "hikvision",
+                   "大华CGI": "dahua", "涂鸦(需授权)": "tuya"}
+        if sel in mapping:
+            return mapping[sel]
+        info = self.onvif_info or {}
+        brand = _brand_from_info(info.get("manufacturer"), info.get("model"),
+                                 {}, self.url_var.get())
+        # 自动：成像能力可用时优先标准 ONVIF；否则按厂家走私有协议
+        if info.get("imaging_xaddr") and info.get("video_source_token"):
+            return "onvif"
+        return brand
+
+    def _cam_http_base(self):
+        host = self._current_host()
+        if not host:
+            return ""
+        return "http://%s" % host
+
+    def _imaging_refresh_private(self, proto, status_var):
+        base = self._cam_http_base()
+        u, p = self.user_var.get().strip(), self.pwd_var.get()
+        if not base:
+            status_var.set("无法解析摄像头 IP。")
+            return
+
+        def work():
+            try:
+                if proto == "hikvision":
+                    root, raw = hik_get_image(base, u, p)
+                    if root is None:
+                        raise RuntimeError(raw)
+                    ir = _xml_find_local(root, ("IrCutFilter", "IRCutFilter"))
+                    fl = _xml_find_local(root, ("Flicker", "AntiFlicker"))
+                    irv = (ir.text or "").strip() if ir is not None else "未知"
+                    flv = (fl.text or "").strip() if fl is not None else "未知"
+                    msg = "当前：红外滤光=%s；抗闪烁=%s（海康ISAPI）" % (irv, flv)
+                elif proto == "dahua":
+                    st, txt = dahua_get_config(base, u, p, "VideoIn")
+                    if st != 200:
+                        raise RuntimeError("HTTP %s" % st)
+                    _k, irv = dahua_find_key(
+                        txt, ("VideoIn[0].IrCutFilter", "VideoIn[0].NightVision"))
+                    _k2, flv = dahua_find_key(txt, ("VideoIn[0].AntiFlicker",))
+                    msg = "当前：红外=%s；抗闪烁=%s（大华CGI）" % (
+                        irv or "未知", flv or "未知")
+                else:
+                    msg = "涂鸦私有控制需授权（见“更多”面板说明）。"
+                self.after(0, lambda: status_var.set(msg))
+            except Exception as e:
+                self.after(0, lambda: status_var.set("读取失败：%s" % e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _imaging_apply_private(self, proto, ircut, flicker, status):
+        base = self._cam_http_base()
+        u, p = self.user_var.get().strip(), self.pwd_var.get()
+        if not base:
+            if status:
+                status.set("无法解析摄像头 IP。")
+            return
+
+        def work():
+            try:
+                if proto == "hikvision":
+                    if ircut:
+                        val = {"AUTO": "auto", "ON": "on", "OFF": "off"}.get(
+                            ircut, ircut.lower())
+                        ok, msg = hik_set_image_field(
+                            base, u, p, ("IrCutFilter", "IRCutFilter"), val)
+                        if not ok:
+                            raise RuntimeError(msg)
+                    if flicker:
+                        val = {"50Hz": "50Hz", "60Hz": "60Hz", "Off": "off"}.get(
+                            flicker, flicker)
+                        ok, msg = hik_set_image_field(
+                            base, u, p, ("Flicker", "AntiFlicker"), val)
+                        if not ok:
+                            raise RuntimeError(msg)
+                elif proto == "dahua":
+                    if ircut:
+                        val = {"AUTO": "auto", "ON": "on", "OFF": "off"}.get(
+                            ircut, ircut.lower())
+                        st, txt = dahua_get_config(base, u, p, "VideoIn")
+                        key, _v = dahua_find_key(
+                            txt, ("VideoIn[0].IrCutFilter", "VideoIn[0].NightVision"))
+                        key = key or "VideoIn[0].IrCutFilter"
+                        ok, msg = dahua_set_config(base, u, p, key, val)
+                        if not ok:
+                            raise RuntimeError(msg)
+                    if flicker:
+                        val = {"50Hz": "50Hz", "60Hz": "60Hz", "Off": "off"}.get(
+                            flicker, flicker)
+                        st, txt = dahua_get_config(base, u, p, "VideoIn")
+                        key, _v = dahua_find_key(txt, ("VideoIn[0].AntiFlicker",))
+                        key = key or "VideoIn[0].AntiFlicker"
+                        ok, msg = dahua_set_config(base, u, p, key, val)
+                        if not ok:
+                            raise RuntimeError(msg)
+                else:
+                    raise RuntimeError(
+                        "涂鸦私有协议需要涂鸦云 AccessID/Secret 或设备 local key，"
+                        "当前未配置，无法直接下发。")
+                if status:
+                    self.after(0, lambda: status.set("已下发，正在刷新…"))
+                self.after(600, lambda: self._imaging_refresh(status))
+            except Exception as e:
+                if status:
+                    self.after(0, lambda: status.set("设置失败：%s" % e))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _toggle_imaging_panel(self, panel, title):
         if panel.winfo_ismapped():
             panel.place_forget()
@@ -4937,6 +5318,10 @@ class NetCamWindow(tk.Toplevel):
         self._toggle_imaging_panel(self.flicker_panel, "抗闪烁")
 
     def _imaging_refresh(self, status_var):
+        proto = self._active_proto()
+        if proto in ("hikvision", "dahua"):
+            self._imaging_refresh_private(proto, status_var)
+            return
         info = self.onvif_info
         if not info:
             return
@@ -4947,26 +5332,44 @@ class NetCamWindow(tk.Toplevel):
                 el = onvif_imaging_get(info["imaging_xaddr"],
                                        info["video_source_token"], u, p, 5)
                 ircut = flicker = ""
+                flicker_present = False
                 if el is not None:
                     for c in el.iter():
                         ln = _onvif_localname(c.tag)
                         if ln == "IrCutFilter" and c.text:
                             ircut = c.text.strip()
-                        elif ln == "Flicker" and c.text:
-                            flicker = c.text.strip()
+                        elif ln == "Flicker":
+                            flicker_present = True
+                            if c.text:
+                                flicker = c.text.strip()
+                self._flicker_supported = flicker_present
                 self.after(0, lambda: status_var.set(
-                    "当前：红外滤光=%s；抗闪烁=%s" % (ircut or "未知", flicker or "未知")))
+                    "当前：红外滤光=%s；抗闪烁=%s" % (ircut or "未知", flicker or "未开放")))
             except Exception as e:
                 self.after(0, lambda: status_var.set("读取失败：%s" % e))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _imaging_apply(self, ircut=None, flicker=None, status=None):
+        proto = self._active_proto()
+        if proto in ("hikvision", "dahua"):
+            if status is None:
+                status = getattr(self, "img_status_var", None)
+            self._imaging_apply_private(proto, ircut, flicker, status)
+            return
         info = self.onvif_info
         if not info:
             return
         if status is None:
             status = getattr(self, "img_status_var", None)
+        # ONVIF 未声明 Flicker 时不盲目下发（涂鸦等方案常把抗闪烁放在私有协议）
+        if flicker and getattr(self, "_flicker_supported", True) is False:
+            msg = ("该机型 ONVIF 未开放抗闪烁(Flicker)。可在上方“控制协议”切换为"
+                   "海康ISAPI/大华CGI 尝试，或使用摄像头官方 App（如涂鸦）设置。")
+            if status:
+                status.set(msg)
+            self.log(msg, "warn")
+            return
         u, p = self.user_var.get().strip(), self.pwd_var.get()
         if status:
             status.set("正在下发设置…")
@@ -5073,23 +5476,94 @@ class NetCamWindow(tk.Toplevel):
         threading.Thread(target=work, daemon=True).start()
 
     def _feat_motion(self, logbox):
-        self._feat_append(logbox,
-                          "移动侦测：ONVIF 标准只定义事件订阅与规则结构，不同品牌的"
-                          "“一键开关/灵敏度/区域”接口差异很大。当前版本已能探测事件服务；"
-                          "若需直接开关，请提供摄像头品牌型号（或在软件中填好密码），"
-                          "我按其私有 CGI/ISAPI 适配。")
+        proto = self._active_proto()
+        base = self._cam_http_base()
+        u = self.user_var.get().strip()
+        p = self.pwd_var.get()
+        if proto == "hikvision" and base:
+            self._feat_append(logbox, "正在读取海康移动侦测状态…")
+
+            def work():
+                enabled = None
+                try:
+                    url = base + "/ISAPI/System/Video/inputs/channels/1/motionDetection"
+                    st, txt, _h = http_digest_request("GET", url, u, p)
+                    if st == 200:
+                        root = ET.fromstring(txt)
+                        el = _xml_find_local(root, ("enabled", "Enabled"))
+                        if el is not None and (el.text or "").strip():
+                            enabled = el.text.strip().lower() == "true"
+                except Exception:
+                    enabled = None
+                self.after(0, lambda: self._motion_ask(
+                    logbox, "海康ISAPI", base, u, p, enabled))
+
+            threading.Thread(target=work, daemon=True).start()
+            return
+        if proto == "dahua" and base:
+            self._feat_append(logbox, "正在读取大华移动侦测状态…")
+
+            def work():
+                enabled = None
+                try:
+                    st, txt = dahua_get_config(base, u, p, "MotionDetect")
+                    if st == 200:
+                        _k, v = dahua_find_key(txt, ("MotionDetect[0].Enable",))
+                        if v is not None:
+                            enabled = v.strip().lower() in ("true", "1", "on")
+                except Exception:
+                    enabled = None
+                self.after(0, lambda: self._motion_ask(
+                    logbox, "大华CGI", base, u, p, enabled))
+
+            threading.Thread(target=work, daemon=True).start()
+            return
+        self._feat_append(
+            logbox,
+            "当前协议为 %s。ONVIF 标准只定义事件订阅与规则结构，移动侦测的"
+            "“一键开关/灵敏度/区域”各品牌差异很大；涂鸦等方案还需涂鸦云授权或 local key。\n"
+            "若为海康/大华设备，请在上方“控制协议”选择对应协议并填好账号密码，再点本按钮即可开关；"
+            "也可直接在摄像头官方 App 中设置。"
+            % ("自动/ONVIF" if proto == "onvif" else proto))
+
+    def _motion_ask(self, logbox, proto_name, base, u, p, enabled):
+        state = "开启" if enabled is True else ("关闭" if enabled is False else "未知")
+        ans = messagebox.askyesnocancel(
+            "移动侦测",
+            "当前移动侦测：%s。\n\n“是”=开启，“否”=关闭，“取消”=不操作。" % state,
+            parent=self)
+        if ans is None:
+            return
+        enable = bool(ans)
+        self._feat_append(logbox, "正在下发移动侦测%s…" % ("开启" if enable else "关闭"))
+
+        def work():
+            try:
+                if proto_name == "海康ISAPI":
+                    ok, msg = hik_set_motion(base, u, p, enable)
+                else:
+                    ok, msg = dahua_set_config(
+                        base, u, p, "MotionDetect[0].Enable",
+                        "true" if enable else "false")
+                self.after(0, lambda: self._feat_append(logbox, msg))
+            except Exception as e:
+                self.after(0, lambda: self._feat_append(logbox, "下发失败：%s" % e))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _feat_track(self, logbox):
         self._feat_append(logbox,
-                          "移动追踪（自动跟踪）属于厂商智能功能，ONVIF 无统一开关，"
-                          "通常需厂商私有协议或在摄像头官方 App 中开启。")
+                          "移动追踪（自动跟踪）属于厂商智能功能，ONVIF 无统一开关。"
+                          "海康/大华可在对应协议下尝试智能跟踪接口（不同固件路径差异较大）；"
+                          "涂鸦等方案需涂鸦云授权或设备 local key。当前可先在摄像头官方 App 中开启。")
 
     def _feat_playback(self, logbox):
         info = self.onvif_info
         if not info or not info.get("replay_xaddr"):
             self._feat_append(logbox,
-                              "设备未声明 Replay 回放服务。TF 卡录像列表通常由厂商私有接口提供，"
-                              "需按品牌适配（可在官方 App 中回放）。")
+                              "设备未声明 Replay 回放服务。TF 卡录像列表通常由厂商私有接口提供："
+                              "海康可用 ISAPI ContentMgmt 搜索录像、大华可用 playback CGI；"
+                              "涂鸦需云授权。可在官方 App 中回放，或在上方切换到对应品牌协议后再试。")
             return
         u, p = self.user_var.get().strip(), self.pwd_var.get()
 
@@ -5984,7 +6458,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.6.0" % APP_NAME)
+        self.title("%s  v1.7.0" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _ico = resource_path(os.path.join("assets", "财神.ico"))
@@ -6751,7 +7225,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.6.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.7.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
