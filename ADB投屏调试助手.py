@@ -2784,6 +2784,159 @@ def onvif_get_stream_uri(ip, port=80, user="", pwd="", timeout=8):
 
 
 # ----------------------------------------------------------------------------
+# ONVIF 控制扩展：能力探测 / 云台 PTZ / 成像（夜视、抗闪烁）
+# ----------------------------------------------------------------------------
+_ONVIF_SCHEMA = "http://www.onvif.org/ver10/schema"
+
+
+def _onvif_service_xaddrs(cap_xml):
+    """从 GetCapabilities 响应提取各服务 XAddr。"""
+    result = {}
+    try:
+        root = ET.fromstring(cap_xml)
+        wanted = ("Media", "Media2", "PTZ", "Imaging", "Events",
+                  "Recording", "Replay", "DeviceIO")
+        for e in root.iter():
+            name = _onvif_localname(e.tag)
+            if name in wanted and name not in result:
+                for c in list(e):
+                    if _onvif_localname(c.tag) == "XAddr" and c.text and c.text.strip():
+                        result[name] = c.text.strip()
+                        break
+    except Exception:
+        pass
+    return result
+
+
+def onvif_probe(device_url, user="", pwd="", timeout=6):
+    """综合探测：服务地址、设备信息、首个 Profile 的 token / 视频源 / PTZ 配置。"""
+    out = {
+        "device_url": device_url, "services": {},
+        "manufacturer": "", "model": "",
+        "profile_token": "", "video_source_token": "", "ptz_token": "",
+        "ptz_xaddr": "", "imaging_xaddr": "", "events_xaddr": "",
+        "recording_xaddr": "", "replay_xaddr": "",
+    }
+    cap_xml = _onvif_soap_post(
+        device_url,
+        _onvif_envelope(
+            '<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>',
+            user, pwd), timeout)
+    svcs = _onvif_service_xaddrs(cap_xml)
+    out["services"] = svcs
+    for k in ("PTZ", "Imaging", "Events", "Recording", "Replay"):
+        out[k.lower() + "_xaddr"] = svcs.get(k, "")
+
+    try:
+        info_xml = _onvif_soap_post(
+            device_url,
+            _onvif_envelope("<tds:GetDeviceInformation/>", user, pwd), timeout)
+        iroot = ET.fromstring(info_xml)
+        for key, tag in (("manufacturer", "Manufacturer"), ("model", "Model")):
+            el = _onvif_find_first(iroot, tag)
+            if el is not None and el.text:
+                out[key] = el.text.strip()
+    except Exception:
+        pass
+
+    media_url = svcs.get("Media") or svcs.get("Media2")
+    if media_url:
+        try:
+            prof_xml = _onvif_soap_post(
+                media_url,
+                _onvif_envelope("<trt:GetProfiles/>", user, pwd), timeout)
+            proot = ET.fromstring(prof_xml)
+            for e in proot.iter():
+                if _onvif_localname(e.tag) == "Profiles":
+                    out["profile_token"] = e.get("token") or ""
+                    for c in e.iter():
+                        ln = _onvif_localname(c.tag)
+                        if ln == "VideoSourceConfiguration" and c.get("token"):
+                            out["video_source_token"] = c.get("token")
+                        elif ln == "PTZConfiguration" and c.get("token"):
+                            out["ptz_token"] = c.get("token")
+                    break
+        except Exception:
+            pass
+    return out
+
+
+def onvif_ptz_move(ptz_url, profile_token, pan, tilt, zoom, user="", pwd="", timeout=4):
+    """连续移动：pan/tilt/zoom 取值 -1~1；调用后设备持续运动，需再调 stop。"""
+    inner = (
+        '<tptz:ContinuousMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">'
+        '<tptz:ProfileToken>%s</tptz:ProfileToken>'
+        '<tptz:Velocity>'
+        '<tt:PanTilt x="%.3f" y="%.3f"/>'
+        '<tt:Zoom x="%.3f"/>'
+        '</tptz:Velocity></tptz:ContinuousMove>'
+    ) % (profile_token, pan, tilt, zoom)
+    return _onvif_soap_post(ptz_url, _onvif_envelope(inner, user, pwd), timeout)
+
+
+def onvif_ptz_stop(ptz_url, profile_token, user="", pwd="", timeout=4):
+    inner = (
+        '<tptz:Stop xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">'
+        '<tptz:ProfileToken>%s</tptz:ProfileToken>'
+        '<tptz:PanTilt>true</tptz:PanTilt><tptz:Zoom>true</tptz:Zoom>'
+        '</tptz:Stop>' % profile_token)
+    return _onvif_soap_post(ptz_url, _onvif_envelope(inner, user, pwd), timeout)
+
+
+def onvif_imaging_get(imaging_url, video_token, user="", pwd="", timeout=5):
+    inner = (
+        '<trt:GetImagingSettings>'
+        '<trt:VideoSourceToken>%s</trt:VideoSourceToken>'
+        '</trt:GetImagingSettings>' % video_token)
+    xml = _onvif_soap_post(imaging_url, _onvif_envelope(inner, user, pwd), timeout)
+    root = ET.fromstring(xml)
+    return _onvif_find_first(root, "ImagingSettings")
+
+
+def imaging_apply(settings, ircut=None, flicker=None):
+    """在原 ImagingSettings 上修改红外滤光/抗闪烁，返回 (ok, element_or_msg)。"""
+    import copy
+    s = copy.deepcopy(settings)
+    if ircut:
+        el = None
+        for c in list(s):
+            if _onvif_localname(c.tag) == "IrCutFilter":
+                el = c
+                break
+        if el is None:
+            el = ET.SubElement(s, "{%s}IrCutFilter" % _ONVIF_SCHEMA)
+        el.text = ircut
+    if flicker:
+        exp = None
+        for c in list(s):
+            if _onvif_localname(c.tag) == "Exposure":
+                exp = c
+                break
+        if exp is None:
+            return False, "设备未提供曝光(Exposure)设置，无法切换抗闪烁。"
+        fl = None
+        for c in list(exp):
+            if _onvif_localname(c.tag) == "Flicker":
+                fl = c
+                break
+        if fl is None:
+            fl = ET.SubElement(exp, "{%s}Flicker" % _ONVIF_SCHEMA)
+        fl.text = flicker
+    return True, s
+
+
+def onvif_imaging_set(imaging_url, video_token, settings_element, user="", pwd="", timeout=5):
+    body_xml = ET.tostring(settings_element, encoding="unicode")
+    inner = (
+        '<trt:SetImagingSettings>'
+        '<trt:VideoSourceToken>%s</trt:VideoSourceToken>'
+        '%s'
+        '<trt:ForcePersistence>true</trt:ForcePersistence>'
+        '</trt:SetImagingSettings>' % (video_token, body_xml))
+    return _onvif_soap_post(imaging_url, _onvif_envelope(inner, user, pwd), timeout)
+
+
+# ----------------------------------------------------------------------------
 # 局域网摄像头自动发现
 #   1) 枚举本机所在的私网 /24 网段；
 #   2) 并发 TCP 探测摄像头常用端口（RTSP/海康/大华/雄迈/Web）；
@@ -3042,6 +3195,19 @@ class NetCamWindow(tk.Toplevel):
         self._rec_tmp = ""
         self._rec_start = 0.0
         self._finalize_rec = False
+        self._rec_w = 0
+        self._rec_h = 0
+
+        # 画面显示变换（仅影响预览与抓拍，不影响原始拉流）
+        self.rotate_deg = 0
+        self.zoom = 1.0
+        # ONVIF 控制
+        self.onvif_info = None
+        self._onvif_probing = False
+        self._onvif_device_url = ""
+        self.ptz_dlg = None
+        self.img_dlg = None
+        self.feat_dlg = None
 
         cfg = getattr(self.app, "cfg", {}) or {}
         self.history = [u for u in (cfg.get("netcam_history") or []) if u]
@@ -3130,7 +3296,7 @@ class NetCamWindow(tk.Toplevel):
                               font=("Microsoft YaHei UI", 11), justify="center")
         self.video.pack(fill="both", expand=True)
 
-        # 控制行
+        # 控制行（第一行：画面操作）
         ctl = ttk.Frame(self, padding=(10, 0))
         ctl.pack(fill="x")
         self.btn_shot = ttk.Button(ctl, text="📷 抓拍保存", command=self.snapshot,
@@ -3139,9 +3305,36 @@ class NetCamWindow(tk.Toplevel):
         self.btn_rec = ttk.Button(ctl, text="● 开始录像", command=self.toggle_record,
                                   state="disabled")
         self.btn_rec.pack(side="left", padx=6)
+        self.btn_rot = ttk.Button(ctl, text="🔄 旋转 0°", command=self.rotate_frame,
+                                  state="disabled")
+        self.btn_rot.pack(side="left")
+        self.btn_zin = ttk.Button(ctl, text="🔍+", width=5, command=self.zoom_in,
+                                  state="disabled")
+        self.btn_zin.pack(side="left", padx=(6, 2))
+        self.btn_zout = ttk.Button(ctl, text="🔍−", width=5, command=self.zoom_out,
+                                   state="disabled")
+        self.btn_zout.pack(side="left")
+        self.btn_fit = ttk.Button(ctl, text="适应窗口", command=self.zoom_fit,
+                                  state="disabled")
+        self.btn_fit.pack(side="left", padx=(6, 0))
         self.status_var = tk.StringVar(value="状态：未连接")
         ttk.Label(ctl, textvariable=self.status_var,
                   foreground="#475569").pack(side="left", padx=8)
+
+        # 控制行（第二行：摄像头设备控制）
+        ctl2 = ttk.Frame(self, padding=(10, 3))
+        ctl2.pack(fill="x")
+        self.btn_ptz = ttk.Button(ctl2, text="🎥 云台方向 / 变焦",
+                                  command=self.open_ptz, state="disabled")
+        self.btn_ptz.pack(side="left")
+        self.btn_img = ttk.Button(ctl2, text="🌙 夜视 / 抗闪烁",
+                                  command=self.open_imaging, state="disabled")
+        self.btn_img.pack(side="left", padx=6)
+        self.btn_feat = ttk.Button(ctl2, text="🛠 移动侦测 / 追踪 / 回放",
+                                   command=self.open_features, state="disabled")
+        self.btn_feat.pack(side="left")
+        ttk.Label(ctl2, text="（云台/夜视等需摄像头支持 ONVIF，部分功能需账号密码）",
+                  foreground="#94a3b8").pack(side="left", padx=8)
 
         logf = ttk.LabelFrame(self, text="日志", padding=6)
         logf.pack(fill="x", padx=10, pady=(4, 10))
@@ -3671,6 +3864,9 @@ class NetCamWindow(tk.Toplevel):
         self.btn_disc.configure(state="disabled")
         self.btn_shot.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
+        for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
+                  self.btn_ptz, self.btn_img, self.btn_feat):
+            b.configure(state="disabled")
         self.status_var.set("状态：已断开")
         self.video.configure(image="", text="已断开\n\n可修改地址后重新连接。")
         self.tk_img = None
@@ -3723,7 +3919,11 @@ class NetCamWindow(tk.Toplevel):
                 # 录像写入（在读取线程，避免跨线程操作 writer）
                 if self.recording and self.writer is not None:
                     try:
-                        self.writer.write(frame)
+                        out = self._rotate_frame(frame)
+                        if self._rec_w and (
+                                out.shape[1] != self._rec_w or out.shape[0] != self._rec_h):
+                            out = cv2.resize(out, (self._rec_w, self._rec_h))
+                        self.writer.write(out)
                     except Exception:
                         pass
             # 结束录像封装
@@ -3748,9 +3948,14 @@ class NetCamWindow(tk.Toplevel):
         self._fps_n = 0
         self.btn_shot.configure(state="normal")
         self.btn_rec.configure(state="normal")
+        for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
+                  self.btn_ptz, self.btn_img, self.btn_feat):
+            b.configure(state="normal")
         self.status_var.set("状态：已连接 %dx%d" % (w, h))
         self.log("连接成功：%dx%d%s。" % (
             w, h, ("，标称 %.1f fps" % fps) if fps and fps > 0 else ""), "ok")
+        # 后台探测 ONVIF 控制能力（云台/成像/回放）
+        threading.Thread(target=self._probe_onvif_async, daemon=True).start()
 
     def _diagnose_url(self):
         """连接失败时，针对最常见的“把网页地址当成视频流”给出可操作提示。"""
@@ -3779,6 +3984,9 @@ class NetCamWindow(tk.Toplevel):
         self.btn_disc.configure(state="disabled")
         self.btn_shot.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
+        for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
+                  self.btn_ptz, self.btn_img, self.btn_feat):
+            b.configure(state="disabled")
         self.status_var.set("状态：连接失败")
         self.video.configure(image="", text="连接失败\n\n请查看下方日志中的原因与解决提示。")
         self.tk_img = None
@@ -3793,6 +4001,9 @@ class NetCamWindow(tk.Toplevel):
             self.btn_disc.configure(state="disabled")
             self.btn_shot.configure(state="disabled")
             self.btn_rec.configure(state="disabled")
+            for b in (self.btn_rot, self.btn_zin, self.btn_zout, self.btn_fit,
+                      self.btn_ptz, self.btn_img, self.btn_feat):
+                b.configure(state="disabled")
 
     # ---------------- 画面刷新（UI 线程定时取最新帧） ----------------
     def _tick(self):
@@ -3804,12 +4015,13 @@ class NetCamWindow(tk.Toplevel):
                 with self._lock:
                     frame = None if self.latest is None else self.latest.copy()
                 if frame is not None:
+                    frame = self._rotate_frame(frame)
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     img = Image.fromarray(rgb)
                     cw = max(100, self.video.winfo_width())
                     ch = max(100, self.video.winfo_height())
                     iw, ih = img.size
-                    scale = min(cw / iw, ch / ih)
+                    scale = min(cw / iw, ch / ih) * self.zoom
                     if scale > 0:
                         nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
                         img = img.resize((nw, nh), Image.BILINEAR)
@@ -3818,6 +4030,33 @@ class NetCamWindow(tk.Toplevel):
         except Exception:
             pass
         self.tick_job = self.after(33, self._tick)
+
+    # ---------------- 画面旋转 / 缩放 ----------------
+    def _rotate_frame(self, frame):
+        import cv2
+        deg = self.rotate_deg % 360
+        if deg == 90:
+            return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        if deg == 180:
+            return cv2.rotate(frame, cv2.ROTATE_180)
+        if deg == 270:
+            return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        return frame
+
+    def rotate_frame(self):
+        self.rotate_deg = (self.rotate_deg + 90) % 360
+        self.btn_rot.configure(text="🔄 旋转 %d°" % self.rotate_deg)
+        self.log("画面旋转为 %d°（预览与抓拍生效；录像按开始录像时的方向）。"
+                 % self.rotate_deg, "dim")
+
+    def zoom_in(self):
+        self.zoom = min(4.0, round(self.zoom + 0.25, 2))
+
+    def zoom_out(self):
+        self.zoom = max(0.5, round(self.zoom - 0.25, 2))
+
+    def zoom_fit(self):
+        self.zoom = 1.0
 
     def _stat_tick(self):
         if not self.winfo_exists():
@@ -3848,6 +4087,7 @@ class NetCamWindow(tk.Toplevel):
         if frame is None:
             messagebox.showinfo("提示", "当前没有可保存的画面，请先连接视频流。", parent=self)
             return
+        frame = self._rotate_frame(frame)
         d = self.dir_var.get().strip() or self.save_dir
         try:
             os.makedirs(d, exist_ok=True)
@@ -3880,8 +4120,10 @@ class NetCamWindow(tk.Toplevel):
         if frame is None:
             messagebox.showinfo("提示", "当前没有可录制的画面，请先连接视频流。", parent=self)
             return
+        frame = self._rotate_frame(frame)
         cv2, _I, _T = self._import_cv2()
         h, w = frame.shape[:2]
+        self._rec_w, self._rec_h = w, h
         fps = self.stream_fps if self.stream_fps and self.stream_fps > 0 else 20.0
         # 先写纯英文临时路径，结束后再移动到中文目标目录
         tmp = os.path.join(tempfile.gettempdir(),
@@ -3930,6 +4172,494 @@ class NetCamWindow(tk.Toplevel):
             except Exception as e:
                 self.after(0, lambda: self.log("录像移动失败（临时文件仍在）：%s；%s" % (tmp, e), "err"))
         self._finalize_rec = False
+
+    # ---------------- ONVIF 能力探测 / 云台 / 成像 ----------------
+    def _current_host(self):
+        u = self.url_var.get().strip()
+        if not u or "://" not in u:
+            return ""
+        try:
+            rest = u.split("://", 1)[1].split("/", 1)[0]
+            if "@" in rest:
+                rest = rest.split("@", 1)[1]
+            return rest.split(":")[0]
+        except Exception:
+            return ""
+
+    def _detect_onvif(self):
+        host = self._current_host()
+        u = self.user_var.get().strip()
+        p = self.pwd_var.get()
+        url = self._onvif_device_url
+        if not url and host:
+            try:
+                for ip, x in onvif_discover(2.5):
+                    if ip == host:
+                        url = x
+                        break
+            except Exception:
+                pass
+        if not url and host:
+            for port in (80, 8000, 8080, 6688, 8899):
+                for path in ("/onvif/device_service", "/onvif/Device"):
+                    cand = "http://%s:%d%s" % (host, port, path)
+                    try:
+                        _onvif_soap_post(
+                            cand,
+                            _onvif_envelope(
+                                '<tds:GetCapabilities><tds:Category>All</tds:Category>'
+                                '</tds:GetCapabilities>', u, p), 2)
+                        url = cand
+                        break
+                    except Exception:
+                        continue
+                if url:
+                    break
+        if not url:
+            raise RuntimeError("未找到 ONVIF 设备服务（可先用“ONVIF 手动获取”搜索，"
+                               "或确认摄像头已开启 ONVIF）。")
+        info = onvif_probe(url, u, p, 6)
+        self._onvif_device_url = url
+        return info
+
+    def _probe_onvif_async(self, then=None):
+        if self._onvif_probing:
+            if then:
+                self.after(400, lambda: self._ensure_onvif(then))
+            return
+        self._onvif_probing = True
+
+        def work():
+            info, err = None, ""
+            try:
+                info = self._detect_onvif()
+            except Exception as e:
+                err = str(e)
+            self.after(0, lambda: self._on_probe_done(info, err, then))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ensure_onvif(self, then):
+        if self.onvif_info and self.onvif_info.get("device_url"):
+            then(self.onvif_info)
+        else:
+            self._probe_onvif_async(then)
+
+    def _on_probe_done(self, info, err, then):
+        self._onvif_probing = False
+        if info:
+            self.onvif_info = info
+            caps = []
+            if info.get("ptz_xaddr"):
+                caps.append("云台")
+            if info.get("imaging_xaddr"):
+                caps.append("夜视/成像")
+            if info.get("events_xaddr"):
+                caps.append("事件")
+            if info.get("recording_xaddr") or info.get("replay_xaddr"):
+                caps.append("录像回放")
+            model = ("（%s %s）" % (info["manufacturer"], info["model"])).strip()
+            self.log("ONVIF 已连接%s，可用能力：%s。" % (
+                model, "、".join(caps) if caps else "仅基础取流"), "ok")
+        else:
+            self.log("ONVIF 控制探测失败：%s" % (err or "未知错误"), "warn")
+        if then:
+            try:
+                then(info)
+            except Exception:
+                pass
+
+    # ---------------- 云台 ----------------
+    def open_ptz(self):
+        if self.ptz_dlg is not None and self.ptz_dlg.winfo_exists():
+            self.ptz_dlg.lift()
+            self.ptz_dlg.focus_force()
+            return
+
+        def build(info):
+            if not info or not info.get("ptz_xaddr") or not info.get("profile_token"):
+                messagebox.showinfo(
+                    "云台控制",
+                    "未获取到云台(PTZ)能力。\n\n可能原因：\n"
+                    "1. 该摄像头是枪机/定焦，本身不支持转动；\n"
+                    "2. 摄像头未开启 ONVIF 或账号无 PTZ 权限；\n"
+                    "3. 需要在上方填写摄像头账号密码后重新连接。",
+                    parent=self)
+                return
+            self._build_ptz_dlg(info)
+
+        self._ensure_onvif(build)
+
+    def _build_ptz_dlg(self, info):
+        dlg = tk.Toplevel(self)
+        self.ptz_dlg = dlg
+        dlg.title("云台控制（按住方向键转动，松开停止）")
+        dlg.geometry("340x430")
+        dlg.minsize(320, 400)
+        dlg.configure(bg="#dde5ee")
+        dlg.transient(self)
+
+        ttk.Label(dlg, text="%s %s" % (info.get("manufacturer", ""),
+                                       info.get("model", "")),
+                  foreground="#475569").pack(pady=(10, 2))
+        ttk.Label(dlg, text="按住方向键连续转动，松开即停；变焦同理。",
+                  foreground="#94a3b8").pack()
+
+        pad = ttk.Frame(dlg, padding=12)
+        pad.pack()
+        grid = ttk.Frame(pad)
+        grid.pack()
+
+        def hold(pan, tilt, zoom=0.0):
+            def press(_e=None):
+                self._ptz_send(pan, tilt, zoom)
+            def release(_e=None):
+                self._ptz_stop()
+            return press, release
+
+        def make_btn(text, r, c, pan=0.0, tilt=0.0, zoom=0.0, w=5):
+            b = tk.Button(grid, text=text, width=w, height=2,
+                          bg="#eef2f7", activebackground="#cfe0f5",
+                          relief="raised", bd=2, font=("Microsoft YaHei UI", 11))
+            b.grid(row=r, column=c, padx=4, pady=4)
+            pr, rl = hold(pan, tilt, zoom)
+            b.bind("<ButtonPress-1>", pr)
+            b.bind("<ButtonRelease-1>", rl)
+            b.bind("<Leave>", lambda e: self._ptz_stop())
+            return b
+
+        make_btn("↑", 0, 1, 0.0, 1.0)
+        make_btn("←", 1, 0, -1.0, 0.0)
+        make_btn("■", 1, 1, 0.0, 0.0)
+        make_btn("→", 1, 2, 1.0, 0.0)
+        make_btn("↓", 2, 1, 0.0, -1.0)
+
+        zf = ttk.Frame(pad)
+        zf.pack(pady=(6, 0))
+        for txt, z in (("变焦 ＋", 1.0), ("变焦 －", -1.0)):
+            b = tk.Button(zf, text=txt, width=10, height=1,
+                          bg="#eef2f7", activebackground="#cfe0f5", relief="raised", bd=2)
+            b.pack(side="left", padx=6)
+            pr, rl = hold(0.0, 0.0, z)
+            b.bind("<ButtonPress-1>", pr)
+            b.bind("<ButtonRelease-1>", rl)
+            b.bind("<Leave>", lambda e: self._ptz_stop())
+
+        speed_var = tk.DoubleVar(value=0.5)
+        sf = ttk.Frame(pad)
+        sf.pack(pady=10)
+        ttk.Label(sf, text="速度").pack(side="left")
+        ttk.Scale(sf, from_=0.1, to=1.0, variable=speed_var, length=150).pack(
+            side="left", padx=8)
+
+        status = tk.StringVar(value="就绪")
+        ttk.Label(dlg, textvariable=status, foreground="#475569").pack()
+
+        def close():
+            self._ptz_stop()
+            self.ptz_dlg = None
+            dlg.destroy()
+
+        ttk.Button(dlg, text="关闭", command=close).pack(pady=10)
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        self._ptz_speed_var = speed_var
+
+    def _ptz_send(self, pan, tilt, zoom):
+        info = self.onvif_info
+        if not info or not info.get("ptz_xaddr") or not info.get("profile_token"):
+            return
+        speed = getattr(self, "_ptz_speed_var", None)
+        s = speed.get() if speed else 0.5
+        pan, tilt, zoom = pan * s, tilt * s, zoom * s
+        u = self.user_var.get().strip()
+        p = self.pwd_var.get()
+
+        def work():
+            try:
+                onvif_ptz_move(info["ptz_xaddr"], info["profile_token"],
+                               pan, tilt, zoom, u, p, 4)
+            except Exception as e:
+                self.after(0, lambda: self.log("云台指令失败：%s" % e, "err"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ptz_stop(self):
+        info = self.onvif_info
+        if not info or not info.get("ptz_xaddr") or not info.get("profile_token"):
+            return
+        u = self.user_var.get().strip()
+        p = self.pwd_var.get()
+
+        def work():
+            try:
+                onvif_ptz_stop(info["ptz_xaddr"], info["profile_token"], u, p, 4)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 夜视 / 抗闪烁 ----------------
+    def open_imaging(self):
+        if self.img_dlg is not None and self.img_dlg.winfo_exists():
+            self.img_dlg.lift()
+            return
+
+        def build(info):
+            if not info or not info.get("imaging_xaddr") or not info.get("video_source_token"):
+                messagebox.showinfo(
+                    "夜视 / 抗闪烁",
+                    "未获取到成像(Imaging)服务或视频源。\n"
+                    "可能需要账号密码、设备不支持，或该功能由厂商私有协议提供。",
+                    parent=self)
+                return
+            self._build_imaging_dlg(info)
+
+        self._ensure_onvif(build)
+
+    def _build_imaging_dlg(self, info):
+        dlg = tk.Toplevel(self)
+        self.img_dlg = dlg
+        dlg.title("夜视 / 抗闪烁（ONVIF 成像）")
+        dlg.geometry("420x360")
+        dlg.minsize(380, 320)
+        dlg.configure(bg="#dde5ee")
+        dlg.transient(self)
+
+        ttk.Label(dlg, text="%s %s" % (info.get("manufacturer", ""),
+                                       info.get("model", "")),
+                  foreground="#475569").pack(pady=(10, 4))
+
+        cur = tk.StringVar(value="正在读取当前设置…")
+        ttk.Label(dlg, textvariable=cur, foreground="#334155",
+                  wraplength=380, justify="left").pack(padx=14, anchor="w")
+
+        f1 = ttk.LabelFrame(dlg, text="红外夜视 / 滤光片", padding=10)
+        f1.pack(fill="x", padx=14, pady=10)
+        for txt, val in (("自动", "AUTO"), ("白天（彩色）", "ON"), ("夜视（黑白）", "OFF")):
+            ttk.Button(f1, text=txt, width=14,
+                       command=lambda v=val: self._imaging_apply(ircut=v, status=cur)
+                       ).pack(side="left", padx=4)
+
+        f2 = ttk.LabelFrame(dlg, text="抗闪烁（市电频率）", padding=10)
+        f2.pack(fill="x", padx=14)
+        for txt, val in (("50Hz", "50Hz"), ("60Hz", "60Hz"), ("关闭", "Off")):
+            ttk.Button(f2, text=txt, width=10,
+                       command=lambda v=val: self._imaging_apply(flicker=v, status=cur)
+                       ).pack(side="left", padx=4)
+
+        ttk.Label(dlg, text="说明：不同摄像头对“夜视”的实现不同；若设置后无变化，"
+                            "通常需在摄像头官方 App/网页中开启红外灯或智能夜视。",
+                  foreground="#94a3b8", wraplength=380, justify="left").pack(
+            padx=14, pady=10)
+        ttk.Button(dlg, text="关闭", command=dlg.destroy).pack(pady=(0, 10))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "img_dlg", None),
+                                                   dlg.destroy()))
+        self._imaging_refresh(cur)
+
+    def _imaging_refresh(self, status_var):
+        info = self.onvif_info
+        if not info:
+            return
+        u, p = self.user_var.get().strip(), self.pwd_var.get()
+
+        def work():
+            try:
+                el = onvif_imaging_get(info["imaging_xaddr"],
+                                       info["video_source_token"], u, p, 5)
+                ircut = flicker = ""
+                if el is not None:
+                    for c in el.iter():
+                        ln = _onvif_localname(c.tag)
+                        if ln == "IrCutFilter" and c.text:
+                            ircut = c.text.strip()
+                        elif ln == "Flicker" and c.text:
+                            flicker = c.text.strip()
+                self.after(0, lambda: status_var.set(
+                    "当前：红外滤光=%s；抗闪烁=%s" % (ircut or "未知", flicker or "未知")))
+            except Exception as e:
+                self.after(0, lambda: status_var.set("读取失败：%s" % e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _imaging_apply(self, ircut=None, flicker=None, status=None):
+        info = self.onvif_info
+        if not info:
+            return
+        u, p = self.user_var.get().strip(), self.pwd_var.get()
+        if status:
+            status.set("正在下发设置…")
+
+        def work():
+            try:
+                el = onvif_imaging_get(info["imaging_xaddr"],
+                                       info["video_source_token"], u, p, 5)
+                if el is None:
+                    raise RuntimeError("设备未返回成像设置")
+                ok, res = imaging_apply(el, ircut, flicker)
+                if not ok:
+                    raise RuntimeError(res)
+                onvif_imaging_set(info["imaging_xaddr"],
+                                  info["video_source_token"], res, u, p, 5)
+                self.after(0, lambda: self.log(
+                    "成像设置已更新（红外=%s，抗闪烁=%s）。" % (
+                        ircut or "不变", flicker or "不变"), "ok"))
+                if status:
+                    self.after(0, lambda: status.set("已下发，正在刷新…"))
+                    self.after(600, lambda: self._imaging_refresh(status))
+            except Exception as e:
+                self.after(0, lambda: self.log("成像设置失败：%s" % e, "err"))
+                if status:
+                    self.after(0, lambda: status.set("设置失败：%s" % e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 移动侦测 / 追踪 / TF 回放 ----------------
+    def open_features(self):
+        if self.feat_dlg is not None and self.feat_dlg.winfo_exists():
+            self.feat_dlg.lift()
+            return
+        dlg = tk.Toplevel(self)
+        self.feat_dlg = dlg
+        dlg.title("移动侦测 / 自动追踪 / TF 卡回放")
+        dlg.geometry("620x480")
+        dlg.minsize(560, 420)
+        dlg.configure(bg="#dde5ee")
+        dlg.transient(self)
+
+        info = self.onvif_info or {}
+        head = "%s %s" % (info.get("manufacturer", ""), info.get("model", ""))
+        ttk.Label(dlg, text=head or "摄像头功能",
+                  font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        ttk.Label(dlg,
+                  text="移动侦测、自动追踪、TF 卡录像回放因厂商私有协议差异较大，"
+                       "下面先做标准 ONVIF 能力探测；若设备未开放标准接口，需按品牌协议适配。",
+                  foreground="#475569", wraplength=580, justify="left").pack(
+            anchor="w", padx=14)
+
+        btns = ttk.Frame(dlg, padding=(14, 8))
+        btns.pack(fill="x")
+        ttk.Button(btns, text="🔍 检测事件/录像服务",
+                   command=lambda: self._feat_probe(logbox)).pack(side="left")
+        ttk.Button(btns, text="移动侦测",
+                   command=lambda: self._feat_motion(logbox)).pack(side="left", padx=6)
+        ttk.Button(btns, text="移动追踪",
+                   command=lambda: self._feat_track(logbox)).pack(side="left")
+        ttk.Button(btns, text="TF 卡回放",
+                   command=lambda: self._feat_playback(logbox)).pack(side="left", padx=6)
+
+        lf = ttk.LabelFrame(dlg, text="探测结果 / 说明", padding=6)
+        lf.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+        logbox = tk.Text(lf, height=12, bg="#eef2f7", fg="#334155",
+                         font=("Consolas", 9), relief="flat", padx=6, pady=4)
+        logbox.pack(fill="both", expand=True)
+
+        def append(msg):
+            ts = datetime.datetime.now().strftime("%H:%M:%S")
+            logbox.insert("end", "[%s] %s\n" % (ts, msg))
+            logbox.see("end")
+
+        append("提示：先在上方填好摄像头账号密码并连接，再点检测，结果更完整。")
+        if info:
+            append("ONVIF 服务：事件=%s；录像=%s；回放=%s。" % (
+                "有" if info.get("events_xaddr") else "无",
+                "有" if info.get("recording_xaddr") else "无",
+                "有" if info.get("replay_xaddr") else "无"))
+
+        ttk.Button(dlg, text="关闭", command=dlg.destroy).pack(pady=(0, 10))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "feat_dlg", None),
+                                                  dlg.destroy()))
+
+    def _feat_append_async(self, logbox, msg):
+        try:
+            self.after(0, lambda: self._feat_append(logbox, msg))
+        except Exception:
+            pass
+
+    def _feat_append(self, logbox, msg):
+        try:
+            ts = datetime.datetime.now().strftime("%H:%M:%S")
+            logbox.insert("end", "[%s] %s\n" % (ts, msg))
+            logbox.see("end")
+        except Exception:
+            pass
+
+    def _feat_probe(self, logbox):
+        info = self.onvif_info
+        if not info:
+            self._feat_append(logbox, "尚未完成 ONVIF 探测，请先连接摄像头。")
+            return
+        u, p = self.user_var.get().strip(), self.pwd_var.get()
+
+        def work():
+            if info.get("events_xaddr"):
+                try:
+                    body = ('<tev:GetEventProperties '
+                            'xmlns:tev="http://www.onvif.org/ver10/events/wsdl"/>')
+                    xml = _onvif_soap_post(info["events_xaddr"],
+                                           _onvif_envelope(body, u, p), 5)
+                    motion = "Motion" in xml
+                    self._feat_append_async(
+                        logbox, "事件服务可访问；是否含移动侦测规则类型：%s。"
+                                % ("是" if motion else "未在属性中发现 Motion 类型"))
+                except Exception as e:
+                    self._feat_append_async(logbox, "事件服务读取失败：%s" % e)
+            else:
+                self._feat_append_async(logbox, "设备未声明 Events 服务。")
+            if info.get("recording_xaddr"):
+                try:
+                    body = ('<trc:GetRecordings '
+                            'xmlns:trc="http://www.onvif.org/ver10/recording/wsdl"/>')
+                    xml = _onvif_soap_post(info["recording_xaddr"],
+                                           _onvif_envelope(body, u, p), 5)
+                    toks = []
+                    root = ET.fromstring(xml)
+                    for e in root.iter():
+                        if _onvif_localname(e.tag) == "RecordingToken":
+                            toks.append(e.text)
+                    self._feat_append_async(
+                        logbox, "录像服务可访问，录像轨道：%d 个%s。" % (
+                            len(toks), ("（%s）" % "、".join(toks[:3])) if toks else ""))
+                except Exception as e:
+                    self._feat_append_async(logbox, "录像服务读取失败：%s" % e)
+            else:
+                self._feat_append_async(logbox, "设备未声明 Recording 服务。")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _feat_motion(self, logbox):
+        self._feat_append(logbox,
+                          "移动侦测：ONVIF 标准只定义事件订阅与规则结构，不同品牌的"
+                          "“一键开关/灵敏度/区域”接口差异很大。当前版本已能探测事件服务；"
+                          "若需直接开关，请提供摄像头品牌型号（或在软件中填好密码），"
+                          "我按其私有 CGI/ISAPI 适配。")
+
+    def _feat_track(self, logbox):
+        self._feat_append(logbox,
+                          "移动追踪（自动跟踪）属于厂商智能功能，ONVIF 无统一开关，"
+                          "通常需厂商私有协议或在摄像头官方 App 中开启。")
+
+    def _feat_playback(self, logbox):
+        info = self.onvif_info
+        if not info or not info.get("replay_xaddr"):
+            self._feat_append(logbox,
+                              "设备未声明 Replay 回放服务。TF 卡录像列表通常由厂商私有接口提供，"
+                              "需按品牌适配（可在官方 App 中回放）。")
+            return
+        u, p = self.user_var.get().strip(), self.pwd_var.get()
+
+        def work():
+            try:
+                body = ('<trp:GetReplayConfigurations '
+                        'xmlns:trp="http://www.onvif.org/ver10/replay/wsdl"/>')
+                xml = _onvif_soap_post(info["replay_xaddr"],
+                                       _onvif_envelope(body, u, p), 5)
+                self._feat_append_async(
+                    logbox, "回放服务可访问（返回 %d 字节）。完整“选片段→软件内播放”"
+                            "将在确认录像轨道后接入。" % len(xml))
+            except Exception as e:
+                self._feat_append_async(logbox, "回放服务访问失败：%s" % e)
+
+        threading.Thread(target=work, daemon=True).start()
 
     # ---------------- 关闭 ----------------
     def on_close(self):
@@ -4804,7 +5534,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.2.0" % APP_NAME)
+        self.title("%s  v1.3.0" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _app_icon = self._load_caishen(256)
@@ -5563,7 +6293,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.2.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.3.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
