@@ -2717,15 +2717,20 @@ def onvif_get_stream_uri(ip, port=80, user="", pwd="", timeout=8):
         raise RuntimeError("无法连接 ONVIF 设备服务（%s）：%s" % (base, last_err))
 
     root = ET.fromstring(cap_xml)
-    # 型号（可选，失败不影响取流）
+    # 厂家 + 型号（可选，失败不影响取流）
     model = ""
     try:
         info_body = _onvif_envelope("<tds:GetDeviceInformation/>", user, pwd)
         info_xml = _onvif_soap_post(device_url, info_body, timeout)
         iroot = ET.fromstring(info_xml)
-        m = _onvif_find_first(iroot, "Model")
-        if m is not None and m.text:
-            model = m.text.strip()
+        _mfr = _onvif_find_first(iroot, "Manufacturer")
+        _mdl = _onvif_find_first(iroot, "Model")
+        _parts = []
+        if _mfr is not None and (_mfr.text or "").strip():
+            _parts.append(_mfr.text.strip())
+        if _mdl is not None and (_mdl.text or "").strip():
+            _parts.append(_mdl.text.strip())
+        model = " ".join(_parts)
     except Exception:
         model = ""
 
@@ -3155,17 +3160,49 @@ def scan_lan_cameras(progress=None, timeout=0.35, onvif_timeout=2.5):
 # 预览用 OpenCV(FFmpeg) 解码，抓拍存 JPG，录像用临时英文路径写入后移动到中文目录。
 # ----------------------------------------------------------------------------
 class NetCamWindow(tk.Toplevel):
-    # 常见摄像头取流地址模板（占位符：用户名/密码/IP/端口/通道）
+    # 常见摄像头取流地址模板。
+    # IP/端口需按实际修改；用户名/密码不用写进地址，在上方输入框填写后连接时自动注入。
+    # 绝大多数支持 ONVIF 的机型，优先用“扫描局域网摄像头 / ONVIF 手动获取”自动得到精确地址。
     TEMPLATES = [
-        ("海康威视 · 主码流", "rtsp://用户名:密码@IP:554/Streaming/Channels/101"),
-        ("海康威视 · 子码流", "rtsp://用户名:密码@IP:554/Streaming/Channels/102"),
-        ("大华 · 主码流", "rtsp://用户名:密码@IP:554/cam/realmonitor?channel=1&subtype=0"),
-        ("大华 · 子码流", "rtsp://用户名:密码@IP:554/cam/realmonitor?channel=1&subtype=1"),
-        ("雄迈/通用 · 主码流", "rtsp://用户名:密码@IP:554/h264/ch1/main/av_stream"),
-        ("宇视 · 主码流", "rtsp://用户名:密码@IP:554/media/video1"),
+        ("海康威视 · 主码流", "rtsp://IP:554/Streaming/Channels/101"),
+        ("海康威视 · 子码流", "rtsp://IP:554/Streaming/Channels/102"),
+        ("海康旧固件 · 主码流", "rtsp://IP:554/h264/ch1/main/av_stream"),
+        ("海康旧固件 · 子码流", "rtsp://IP:554/h264/ch1/sub/av_stream"),
+        ("萤石 EZVIZ · 主码流", "rtsp://IP:554/Streaming/Channels/101"),
+        ("萤石 EZVIZ · 子码流", "rtsp://IP:554/Streaming/Channels/102"),
+        ("大华 · 主码流", "rtsp://IP:554/cam/realmonitor?channel=1&subtype=0"),
+        ("大华 · 子码流", "rtsp://IP:554/cam/realmonitor?channel=1&subtype=1"),
+        ("乐橙 Imou · 主码流", "rtsp://IP:554/cam/realmonitor?channel=1&subtype=0"),
+        ("乐橙 Imou · 子码流", "rtsp://IP:554/cam/realmonitor?channel=1&subtype=1"),
+        ("宇视 Uniview · 主码流", "rtsp://IP:554/media/video1"),
+        ("宇视 Uniview · 子码流", "rtsp://IP:554/media/video2"),
+        ("雄迈 XM/通用方案 · 主码流", "rtsp://IP:554/h264/ch1/main/av_stream"),
+        ("雄迈 XM/通用方案 · 子码流", "rtsp://IP:554/h264/ch1/sub/av_stream"),
+        ("TP-LINK/水星/迅捷 · 主码流", "rtsp://IP:554/stream1"),
+        ("TP-LINK/水星/迅捷 · 子码流", "rtsp://IP:554/stream2"),
+        ("Reolink · 主码流", "rtsp://IP:554/h264Preview_01_main"),
+        ("Reolink · 子码流", "rtsp://IP:554/h264Preview_01_sub"),
+        ("Foscam · 主码流", "rtsp://IP:554/videoMain"),
+        ("Foscam · 子码流", "rtsp://IP:554/videoSub"),
+        ("Vivotek 晶睿 · 主码流", "rtsp://IP:554/live.sdp"),
+        ("Vivotek 晶睿 · 子码流", "rtsp://IP:554/live2.sdp"),
+        ("Axis 安讯士 · 主码流", "rtsp://IP:554/axis-media/media.amp?videocodec=h264"),
+        ("华为好望/SDC · 主码流", "rtsp://IP:554/LiveMedia/ch1/Media1"),
+        ("华为好望/SDC · 子码流", "rtsp://IP:554/LiveMedia/ch1/Media2"),
         ("HTTP-MJPEG 快照流", "http://IP:端口/video.cgi"),
         ("HLS 直播流", "http://IP:端口/live/index.m3u8"),
+        ("ℹ️ 小米/360/小蚁等消费级说明", ""),
     ]
+    BRAND_NOTE = (
+        "部分消费级摄像头默认不开放标准 RTSP/ONVIF，无法直接用本软件拉流：\n\n"
+        "· 小米/米家、360、小蚁、华为家用等：多为私有云协议，官方一般不提供本地 RTSP；"
+        "需先在设备设置里开启 RTSP/ONVIF（若该型号支持），或借助第三方固件，否则只能用厂商 App。\n"
+        "· 萤石、乐橙、TP-LINK 家用机型：需先在官方 App 或网页设置中开启“RTSP/ONVIF”；"
+        "萤石部分新固件默认关闭，密码常为机身标签上的 6 位验证码。\n"
+        "· 双目/多镜头机型：通道号、码流编号可能不同（如 TP-LINK 双目为 /stream1&channel=1）。\n\n"
+        "通用建议：优先点“扫描局域网摄像头”或“ONVIF 手动获取”，由设备自动返回准确地址，"
+        "无需手动选择模板；若仍失败，可用 VLC 先验证该 RTSP 地址与账号密码。"
+    )
     TRANSPORTS = ["自动识别", "RTSP / TCP（稳定低延迟）", "RTSP / UDP", "HTTP / MJPEG / HLS"]
 
     def __init__(self, master):
@@ -3297,7 +3334,7 @@ class NetCamWindow(tk.Toplevel):
         self.tpl_var = tk.StringVar()
         tpl_names = [n for n, _ in self.TEMPLATES]
         self.tpl_cb = ttk.Combobox(r3, textvariable=self.tpl_var,
-                                   values=tpl_names, width=22, state="readonly")
+                                   values=tpl_names, width=28, state="readonly")
         self.tpl_cb.pack(side="left", padx=(4, 6))
         self.tpl_cb.bind("<<ComboboxSelected>>", self._apply_template)
         ttk.Label(r3, text="保存目录").pack(side="left", padx=(10, 0))
@@ -3471,8 +3508,12 @@ class NetCamWindow(tk.Toplevel):
         name = self.tpl_var.get()
         for n, url in self.TEMPLATES:
             if n == name:
+                if not url:
+                    messagebox.showinfo("品牌支持说明", self.BRAND_NOTE, parent=self)
+                    return
                 self.url_var.set(url)
-                self.log("已填入模板：%s，请把 用户名/密码/IP/端口 替换为实际值。" % n, "dim")
+                self.log("已填入模板：%s。请把 IP（端口非 554 时一并修改）改成实际值；"
+                         "账号密码在上方填写，连接时自动带入。" % n, "dim")
                 break
 
     def open_onvif_dialog(self):
@@ -4291,6 +4332,17 @@ class NetCamWindow(tk.Toplevel):
             return ""
         user = self.user_var.get().strip()
         pwd = self.pwd_var.get().strip()
+        # 兼容旧模板里的中文占位符（用户名/密码），按上方输入框的值替换
+        if "用户名" in url or "密码" in url:
+            from urllib.parse import quote as _q
+            if user:
+                url = url.replace("用户名", _q(user, safe=""))
+            if pwd:
+                url = url.replace("密码", _q(pwd, safe=""))
+            # 账号或密码缺失时，移除残留的 userinfo 段，避免把中文占位符当主机名
+            if "用户名" in url or "密码" in url:
+                import re as _re
+                url = _re.sub(r"://[^/@]*@", "://", url, count=1)
         # 若填了账号密码且 URL 未自带凭据，则注入
         if user and "://" in url and "@" not in url.split("://", 1)[1].split("/", 1)[0]:
             from urllib.parse import quote
@@ -5932,7 +5984,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.5.2" % APP_NAME)
+        self.title("%s  v1.6.0" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _ico = resource_path(os.path.join("assets", "财神.ico"))
@@ -6699,7 +6751,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.5.2", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.6.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
