@@ -2784,6 +2784,216 @@ def onvif_get_stream_uri(ip, port=80, user="", pwd="", timeout=8):
 
 
 # ----------------------------------------------------------------------------
+# 局域网摄像头自动发现
+#   1) 枚举本机所在的私网 /24 网段；
+#   2) 并发 TCP 探测摄像头常用端口（RTSP/海康/大华/雄迈/Web）；
+#   3) 叠加 WS-Discovery(ONVIF) 多播结果；
+#   4) 合并去重，按“摄像头特征置信度”排序。
+# 全程只读探测，不修改设备、不需要摄像头密码（取流时才需要）。
+# ----------------------------------------------------------------------------
+
+# 端口 -> (服务名, 是否摄像头高置信特征)
+_CAM_PORT_MAP = {
+    554: ("RTSP 视频流", True),
+    8554: ("RTSP 视频流", True),
+    8000: ("海康威视", True),
+    37777: ("大华", True),
+    34567: ("雄迈/XMEye", True),
+    8899: ("通用摄像头服务", True),
+    80: ("Web 管理", False),
+    8080: ("Web 管理", False),
+    8081: ("Web 管理", False),
+}
+_CAM_HIGH_PORTS = {p for p, (_n, high) in _CAM_PORT_MAP.items() if high}
+
+
+def _is_private_ipv4(ip):
+    try:
+        a, b = int(ip.split(".")[0]), int(ip.split(".")[1])
+    except Exception:
+        return False
+    return a == 10 or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31)
+
+
+def local_ipv4_networks():
+    """返回本机所在私网 /24 网段列表 [(本机IP, 网段前三段)]，去重。"""
+    import socket
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            ips.add(s.getsockname()[0])
+        finally:
+            s.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ":" not in info:
+                ips.add(info)
+    except Exception:
+        pass
+    nets = []
+    seen = set()
+    for ip in ips:
+        if not _is_private_ipv4(ip):
+            continue
+        parts = ip.split(".")
+        if len(parts) != 4:
+            continue
+        base = ".".join(parts[:3])
+        if base not in seen:
+            seen.add(base)
+            nets.append((ip, base))
+    return nets
+
+
+def _tcp_port_open(ip, port, timeout=0.35):
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _ip_to_int(ip):
+    try:
+        return sum(int(x) << (8 * (3 - i)) for i, x in enumerate(ip.split(".")))
+    except Exception:
+        return 0
+
+
+def _onvif_xaddr_port(xaddr):
+    import re
+    try:
+        m = re.search(r"https?://[^/]+?:(\d+)", xaddr or "")
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return 80
+
+
+def _cam_kind_text(ports, onvif_xaddr):
+    tags = []
+    if onvif_xaddr:
+        tags.append("ONVIF")
+    if 554 in ports or 8554 in ports:
+        tags.append("RTSP 视频")
+    if 8000 in ports:
+        tags.append("海康威视")
+    if 37777 in ports:
+        tags.append("大华")
+    if 34567 in ports:
+        tags.append("雄迈/XMEye")
+    if 8899 in ports:
+        tags.append("通用摄像头")
+    web = [p for p in ports if p in (80, 8080, 8081)]
+    if web:
+        tags.append("Web 管理(%s)" % ",".join(str(p) for p in web))
+    if not tags:
+        tags.append("网络设备")
+    return " · ".join(tags)
+
+
+def rtsp_template_for_ip(ip, ports):
+    """根据开放端口推测品牌，返回不带凭据的标准 RTSP 路径（账号密码由界面字段注入）。"""
+    rtsp_port = 554 if 554 in ports else (8554 if 8554 in ports else 554)
+    if 8000 in ports:
+        return "rtsp://%s:%d/Streaming/Channels/101" % (ip, rtsp_port)
+    if 37777 in ports:
+        return "rtsp://%s:%d/cam/realmonitor?channel=1&subtype=0" % (ip, rtsp_port)
+    if 34567 in ports or 8899 in ports:
+        return "rtsp://%s:%d/h264/ch1/main/av_stream" % (ip, rtsp_port)
+    return "rtsp://%s:%d/" % (ip, rtsp_port)
+
+
+def scan_lan_cameras(progress=None, timeout=0.35, onvif_timeout=2.5):
+    """扫描本机所有私网 /24。
+
+    progress(done, total) 可选回调（在后台线程触发，UI 需自行 after 调度）。
+    返回 (nets, rows)；row 字段：ip/ports(dict)/onvif(xaddr或"")/kind/high/rtsp。
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    nets = local_ipv4_networks()
+    onvif_map = {}
+
+    def _run_onvif():
+        try:
+            for ip, xaddr in onvif_discover(onvif_timeout):
+                onvif_map[ip] = xaddr
+        except Exception:
+            pass
+
+    onvif_thread = threading.Thread(target=_run_onvif, daemon=True)
+    onvif_thread.start()
+
+    hosts = []
+    for _local_ip, base in nets:
+        for i in range(1, 255):
+            hosts.append("%s.%d" % (base, i))
+    total = len(hosts)
+    found = {}
+    done = 0
+
+    def _probe(ip):
+        open_ports = {}
+        for port, (_name, _high) in _CAM_PORT_MAP.items():
+            if _tcp_port_open(ip, port, timeout):
+                open_ports[port] = _name
+        return ip, open_ports
+
+    if total:
+        with ThreadPoolExecutor(max_workers=256) as ex:
+            futures = [ex.submit(_probe, ip) for ip in hosts]
+            for fut in as_completed(futures):
+                try:
+                    ip, ports = fut.result()
+                except Exception:
+                    ip, ports = None, {}
+                done += 1
+                if ip and ports:
+                    found[ip] = ports
+                if progress and (done % 10 == 0 or done == total):
+                    try:
+                        progress(done, total)
+                    except Exception:
+                        pass
+
+    onvif_thread.join(timeout=onvif_timeout + 1.0)
+    for ip, xaddr in onvif_map.items():
+        found.setdefault(ip, {})
+
+    rows = []
+    for ip, ports in found.items():
+        xaddr = onvif_map.get(ip, "")
+        high = bool(xaddr) or any(p in _CAM_HIGH_PORTS for p in ports)
+        rows.append({
+            "ip": ip,
+            "ports": ports,
+            "onvif": xaddr,
+            "onvif_port": _onvif_xaddr_port(xaddr) if xaddr else 0,
+            "kind": _cam_kind_text(ports, xaddr),
+            "high": high,
+            "rtsp": rtsp_template_for_ip(ip, ports),
+        })
+    # 高置信（ONVIF/RTSP/品牌端口）优先，其次按 IP 数值
+    rows.sort(key=lambda r: (not r["high"], not r["onvif"],
+                             554 not in r["ports"], _ip_to_int(r["ip"])))
+    return [b for _ip, b in nets], rows
+
+
+# ----------------------------------------------------------------------------
 # 网络摄像头抓取（电脑侧直接拉流，不依赖安卓设备）
 # 支持两类主流协议：
 #   1) RTSP（安防摄像头，rtsp://user:pass@ip:554/...，TCP/UDP）
@@ -2903,9 +3113,11 @@ class NetCamWindow(tk.Toplevel):
 
         r4 = ttk.Frame(top)
         r4.pack(fill="x", pady=(6, 0))
-        ttk.Button(r4, text="🔍 ONVIF 自动发现 / 获取 RTSP 地址",
-                   command=self.open_onvif_dialog).pack(side="left")
-        ttk.Label(r4, text="（ONVIF 用于发现设备和取流地址，实际画面仍走 RTSP/HTTP）",
+        ttk.Button(r4, text="📡 扫描局域网摄像头",
+                   command=self.open_lan_scan).pack(side="left")
+        ttk.Button(r4, text="🔍 ONVIF 手动获取",
+                   command=self.open_onvif_dialog).pack(side="left", padx=(6, 0))
+        ttk.Label(r4, text="（自动扫描端口+ONVIF；也可手动填 IP，画面均在本窗口显示）",
                   foreground="#94a3b8").pack(side="left", padx=8)
 
         # 视频区
@@ -3085,6 +3297,248 @@ class NetCamWindow(tk.Toplevel):
             self.url_var.set(result_var.get().strip()),
             dlg.destroy())).pack(side="right", padx=6)
         ttk.Button(bar, text="关闭", command=dlg.destroy).pack(side="right")
+
+    def open_lan_scan(self):
+        """一键扫描局域网摄像头：端口探测 + ONVIF 合并，列表点选后取流。"""
+        if getattr(self, "_lan_dlg", None) is not None and self._lan_dlg.winfo_exists():
+            self._lan_dlg.lift()
+            self._lan_dlg.focus_force()
+            return
+
+        dlg = tk.Toplevel(self)
+        self._lan_dlg = dlg
+        dlg.title("局域网摄像头自动发现")
+        dlg.geometry("880x600")
+        dlg.minsize(780, 520)
+        dlg.configure(bg="#dde5ee")
+        dlg.transient(self)
+
+        self._lan_rows_all = []
+        self._lan_rows_view = []
+        self._lan_scanning = False
+
+        top = ttk.Frame(dlg, padding=(12, 10, 12, 0))
+        top.pack(fill="x")
+        ttk.Label(
+            top,
+            text="自动扫描本机所在局域网，识别摄像头（RTSP / 海康 / 大华 / 雄迈 / ONVIF）。"
+                 "扫描为只读探测、不需要密码；真正取流时才需要摄像头账号密码。",
+            foreground="#475569", wraplength=840, justify="left").pack(anchor="w")
+
+        ctl = ttk.Frame(dlg, padding=(12, 8, 12, 0))
+        ctl.pack(fill="x")
+        btn_scan = ttk.Button(ctl, text="🔄 开始扫描")
+        btn_scan.pack(side="left")
+        show_all = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ctl, text="同时显示仅开放 Web 端口的设备（路由器/电脑等）",
+                        variable=show_all).pack(side="left", padx=10)
+        prog = ttk.Progressbar(ctl, mode="determinate", length=160)
+        prog.pack(side="left", padx=8)
+        status_var = tk.StringVar(value="尚未扫描。")
+        ttk.Label(ctl, textvariable=status_var, foreground="#475569").pack(side="left", padx=6)
+
+        lf = ttk.LabelFrame(dlg, text="发现的设备（双击：优先 ONVIF 取流，否则按品牌填入 RTSP）",
+                            padding=6)
+        lf.pack(fill="both", expand=True, padx=12, pady=8)
+        cols = ("ip", "kind", "ports")
+        tree = ttk.Treeview(lf, columns=cols, show="headings", selectmode="browse")
+        tree.heading("ip", text="IP 地址")
+        tree.heading("kind", text="类型 / 品牌")
+        tree.heading("ports", text="开放端口")
+        tree.column("ip", width=140, anchor="w")
+        tree.column("kind", width=380, anchor="w")
+        tree.column("ports", width=220, anchor="w")
+        vsb = ttk.Scrollbar(lf, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        acc = ttk.Frame(dlg, padding=(12, 0, 12, 0))
+        acc.pack(fill="x")
+        ttk.Label(acc, text="用户名").pack(side="left")
+        user_var = tk.StringVar(value=self.user_var.get())
+        ttk.Entry(acc, textvariable=user_var, width=14).pack(side="left", padx=(4, 8))
+        ttk.Label(acc, text="密码").pack(side="left")
+        pwd_var = tk.StringVar(value=self.pwd_var.get())
+        ttk.Entry(acc, textvariable=pwd_var, width=14, show="*").pack(side="left", padx=(4, 8))
+
+        bar = ttk.Frame(dlg, padding=(12, 8, 12, 12))
+        bar.pack(fill="x")
+        btn_onvif = ttk.Button(bar, text="ONVIF 获取并连接")
+        btn_onvif.pack(side="left")
+        btn_rtsp = ttk.Button(bar, text="填入 RTSP 并连接")
+        btn_rtsp.pack(side="left", padx=6)
+        btn_fill = ttk.Button(bar, text="仅填入地址")
+        btn_fill.pack(side="left")
+        btn_copy = ttk.Button(bar, text="复制 IP")
+        btn_copy.pack(side="left", padx=6)
+        ttk.Button(bar, text="关闭", command=dlg.destroy).pack(side="right")
+
+        def selected_row():
+            sel = tree.selection()
+            if not sel:
+                return None
+            try:
+                idx = int(sel[0])
+            except ValueError:
+                return None
+            rows = self._lan_rows_view
+            if 0 <= idx < len(rows):
+                return rows[idx]
+            return None
+
+        def render():
+            tree.delete(*tree.get_children())
+            rows = self._lan_rows_all
+            if not show_all.get():
+                rows = [r for r in rows if r["high"]]
+            self._lan_rows_view = rows
+            for i, r in enumerate(rows):
+                ports = ",".join(str(p) for p in sorted(r["ports"]))
+                if not ports and r["onvif"]:
+                    ports = "ONVIF"
+                tree.insert("", "end", iid=str(i),
+                            values=(r["ip"], r["kind"], ports))
+
+        def set_busy(busy, msg):
+            self._lan_scanning = busy
+            state = "disabled" if busy else "normal"
+            for b in (btn_scan, btn_onvif, btn_rtsp, btn_fill, btn_copy):
+                b.configure(state=state)
+            status_var.set(msg)
+
+        def do_scan():
+            if self._lan_scanning:
+                return
+            set_busy(True, "正在扫描局域网，请稍候…")
+            prog.configure(mode="indeterminate")
+            prog.start(12)
+            tree.delete(*tree.get_children())
+
+            def work():
+                try:
+                    nets, rows = scan_lan_cameras(
+                        progress=lambda d, t: self.after(0, lambda: on_prog(d, t)))
+                    self.after(0, lambda: on_done(nets, rows))
+                except Exception as e:
+                    self.after(0, lambda: on_fail(str(e)))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_prog(d, t):
+            if not dlg.winfo_exists():
+                return
+            prog.stop()
+            prog.configure(mode="determinate", maximum=max(t, 1), value=d)
+            status_var.set("正在扫描 %d/%d 个地址…" % (d, t))
+
+        def on_done(nets, rows):
+            if not dlg.winfo_exists():
+                return
+            prog.stop()
+            prog.configure(mode="determinate", value=100)
+            self._lan_rows_all = rows
+            render()
+            if not nets:
+                msg = "未检测到本机私网网段，请确认电脑已连 WiFi/网线。"
+            else:
+                high = sum(1 for r in rows if r["high"])
+                msg = "网段 %s：发现 %d 台疑似摄像头/ONVIF 设备（共 %d 台开放端口设备）。" % (
+                    "、".join(nets), high, len(rows))
+            set_busy(False, msg)
+
+        def on_fail(msg):
+            if not dlg.winfo_exists():
+                return
+            prog.stop()
+            prog.configure(mode="determinate", value=0)
+            set_busy(False, "扫描失败：%s" % msg)
+
+        def apply_cred():
+            if user_var.get():
+                self.user_var.set(user_var.get())
+            if pwd_var.get():
+                self.pwd_var.set(pwd_var.get())
+
+        def fill_rtsp(connect):
+            r = selected_row()
+            if not r:
+                messagebox.showinfo("提示", "请先在列表中选择一台设备。", parent=dlg)
+                return
+            apply_cred()
+            self.url_var.set(r["rtsp"])
+            if connect:
+                dlg.destroy()
+                self.connect()
+            else:
+                status_var.set("已填入 %s 的 RTSP 地址，可在主窗口调整后连接。" % r["ip"])
+
+        def do_onvif(connect=True):
+            r = selected_row()
+            if not r:
+                messagebox.showinfo("提示", "请先选择一台设备。", parent=dlg)
+                return
+            if not r["onvif"]:
+                fill_rtsp(connect)
+                return
+            u, p = user_var.get().strip(), pwd_var.get()
+            port = r.get("onvif_port") or 80
+            set_busy(True, "正在通过 ONVIF 获取 %s 的 RTSP 地址…" % r["ip"])
+
+            def work():
+                try:
+                    rtsp, model = onvif_get_stream_uri(r["ip"], port, u, p, 8)
+                    self.after(0, lambda: on_onvif_ok(rtsp, model, u, p, connect))
+                except Exception as e:
+                    self.after(0, lambda: on_onvif_fail(str(e)))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_onvif_ok(rtsp, model, u, p, connect):
+            if not dlg.winfo_exists():
+                return
+            self.url_var.set(rtsp)
+            if u:
+                self.user_var.set(u)
+            if p:
+                self.pwd_var.set(p)
+            set_busy(False, "ONVIF 取流成功%s。" % ("（%s）" % model if model else ""))
+            if connect:
+                dlg.destroy()
+                self.connect()
+
+        def on_onvif_fail(msg):
+            if not dlg.winfo_exists():
+                return
+            set_busy(False, "ONVIF 获取失败：%s（可改用“填入 RTSP”）" % msg)
+
+        def copy_ip():
+            r = selected_row()
+            if not r:
+                return
+            dlg.clipboard_clear()
+            dlg.clipboard_append(r["ip"])
+            status_var.set("已复制 IP：%s" % r["ip"])
+
+        def on_double(_event):
+            r = selected_row()
+            if not r:
+                return
+            if r["onvif"]:
+                do_onvif(True)
+            else:
+                fill_rtsp(True)
+
+        show_all.trace_add("write", lambda *_: render())
+        tree.bind("<Double-1>", on_double)
+        btn_scan.configure(command=do_scan)
+        btn_onvif.configure(command=lambda: do_onvif(True))
+        btn_rtsp.configure(command=lambda: fill_rtsp(True))
+        btn_fill.configure(command=lambda: fill_rtsp(False))
+        btn_copy.configure(command=copy_ip)
+        dlg.protocol("WM_DELETE_WINDOW",
+                     lambda: (setattr(self, "_lan_dlg", None), dlg.destroy()))
+        dlg.after(300, do_scan)
 
     def choose_dir(self):
         d = filedialog.askdirectory(title="选择抓拍/录像保存目录",
@@ -4350,7 +4804,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.1.1" % APP_NAME)
+        self.title("%s  v1.2.0" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _app_icon = self._load_caishen(256)
@@ -5109,7 +5563,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.1.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.2.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
