@@ -5932,8 +5932,15 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.5.1" % APP_NAME)
+        self.title("%s  v1.5.2" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
+        try:
+            _ico = resource_path(os.path.join("assets", "财神.ico"))
+            if os.path.exists(_ico):
+                # default：让之后创建的所有 Toplevel 子窗口也继承该图标
+                self.iconbitmap(default=_ico)
+        except Exception:
+            pass
         try:
             _app_icon = self._load_caishen(256)
             if _app_icon is not None:
@@ -6692,7 +6699,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.5.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.5.2", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
@@ -8079,6 +8086,13 @@ class App(tk.Tk):
 
 
 def main():
+    # 固定 Windows 任务栏分组与图标，避免被归到 Python/默认图标
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "ADBScreenAssistant.App")
+    except Exception:
+        pass
     app = App()
     app.protocol("WM_DELETE_WINDOW", app.on_close)
     app.mainloop()
