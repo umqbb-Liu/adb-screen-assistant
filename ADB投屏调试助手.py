@@ -5932,7 +5932,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.5.0" % APP_NAME)
+        self.title("%s  v1.5.1" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _app_icon = self._load_caishen(256)
@@ -6315,6 +6315,7 @@ class App(tk.Tk):
         ttk.Button(row1, text="一键启动 ADB 并连接", style="Accent.TButton",
                    command=self.one_click_connect).pack(side="left")
         ttk.Button(row1, text="刷新设备", command=lambda: self.refresh_devices()).pack(side="left", padx=(6, 0))
+        ttk.Button(row1, text="🔧 修复ADB", command=self.repair_adb).pack(side="left", padx=(6, 0))
         self.dev_combo = ttk.Combobox(row1, state="readonly", width=46)
         self.dev_combo.pack(side="left", padx=6)
         self.dev_combo.bind("<<ComboboxSelected>>", self.on_device_change)
@@ -6691,7 +6692,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.5.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.5.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
@@ -6995,6 +6996,69 @@ class App(tk.Tk):
         rc, out, err = run_cmd([self.adb_path, "start-server"], timeout=20)
         if rc != 0:
             self.q.put(("log", "adb start-server 失败：%s" % (err or out), "err"))
+        self.refresh_devices()
+
+    def repair_adb(self):
+        """一键修复：重启 adb 服务、清理残留 adb 进程与 5037 端口占用。"""
+        if not self.adb_path:
+            messagebox.showerror("缺少 ADB", "未找到内置 adb.exe，安装包可能不完整。")
+            return
+        self.status_var.set("正在修复 ADB 服务…")
+        self.log("开始修复 ADB：重启服务并清理残留进程/端口占用…")
+        threading.Thread(target=self._repair_worker, daemon=True).start()
+
+    def _port_owner_pid(self, port=5037):
+        """返回监听指定端口的进程 PID（netstat），无则 None。"""
+        try:
+            rc, out, _ = run_cmd(["netstat", "-ano", "-p", "tcp"], timeout=8)
+            if rc != 0:
+                return None
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[0].upper() == "TCP" and \
+                        parts[3].upper() == "LISTENING" and \
+                        parts[1].endswith(":%d" % port):
+                    try:
+                        return int(parts[-1])
+                    except ValueError:
+                        return None
+        except Exception:
+            return None
+        return None
+
+    def _proc_name(self, pid):
+        try:
+            rc, out, _ = run_cmd(
+                ["tasklist", "/fi", "PID eq %d" % pid, "/fo", "csv", "/nh"],
+                timeout=8)
+            if rc == 0 and out.strip():
+                return out.strip().split('","')[0].strip('"')
+        except Exception:
+            pass
+        return ""
+
+    def _repair_worker(self):
+        # 1) 先正常关闭 adb 服务（会通知占用 5037 的 server 退出）
+        run_cmd([self.adb_path, "kill-server"], timeout=15)
+        time.sleep(1.2)
+        # 2) 若 5037 仍被占用：adb.exe 残留则强制结束；其他软件只提示不擅杀
+        pid = self._port_owner_pid(5037)
+        if pid:
+            name = self._proc_name(pid)
+            if name.lower() == "adb.exe":
+                run_cmd(["taskkill", "/F", "/PID", str(pid)], timeout=10)
+                self.q.put(("log", "已结束残留 adb 进程（PID=%s）。" % pid, "warn"))
+                time.sleep(0.8)
+            else:
+                self.q.put(("log",
+                            "5037 端口被 %s（PID=%s）占用。请退出该软件（如手机助手/模拟器/360）后再点一次“修复ADB”。"
+                            % (name or "未知程序", pid), "err"))
+        # 3) 重新启动服务并刷新设备
+        rc, out, err = run_cmd([self.adb_path, "start-server"], timeout=20)
+        if rc != 0:
+            self.q.put(("log", "adb start-server 失败：%s" % (err or out), "err"))
+        else:
+            self.q.put(("log", "ADB 服务已重启，正在刷新设备列表…", "ok"))
         self.refresh_devices()
 
     def refresh_devices(self, auto=False):
@@ -8001,6 +8065,14 @@ class App(tk.Tk):
             self._cancel_reconnect()
             self.close_shell()
             self._stop_scrcpy()
+            # 关闭内置 adb 服务，释放 _MEI 临时目录，避免退出警告与下次端口残留
+            if self.adb_path:
+                try:
+                    subprocess.run([self.adb_path, "kill-server"],
+                                   capture_output=True, timeout=4,
+                                   creationflags=NO_WINDOW)
+                except Exception:
+                    pass
         finally:
             self._close_op_log()
             self.destroy()
