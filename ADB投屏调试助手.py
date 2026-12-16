@@ -2912,8 +2912,10 @@ class NetCamWindow(tk.Toplevel):
         vf = ttk.LabelFrame(self, text="实时画面", padding=6)
         vf.pack(fill="both", expand=True, padx=10, pady=(4, 6))
         self.video = tk.Label(vf, bg="#0b1220", fg="#94a3b8",
-                              text="未连接\n\n填入 RTSP / HTTP 地址后点“连接”",
-                              font=("Microsoft YaHei UI", 12))
+                              text="未连接\n\n在上方填入视频流地址（rtsp:// 或 .mjpg/.m3u8）后点“连接”\n"
+                                   "画面直接显示在本窗口，不会打开浏览器；\n"
+                                   "注意：要填视频流地址，不是摄像头的管理网页地址",
+                              font=("Microsoft YaHei UI", 11), justify="center")
         self.video.pack(fill="both", expand=True)
 
         # 控制行
@@ -3174,6 +3176,7 @@ class NetCamWindow(tk.Toplevel):
         if "://" not in url:
             messagebox.showwarning("提示", "地址格式不正确，应以 rtsp:// 或 http(s):// 开头。", parent=self)
             return
+        self._last_url = url
         cv2_mod = self._import_cv2()
         if cv2_mod is None:
             return
@@ -3295,6 +3298,26 @@ class NetCamWindow(tk.Toplevel):
         self.log("连接成功：%dx%d%s。" % (
             w, h, ("，标称 %.1f fps" % fps) if fps and fps > 0 else ""), "ok")
 
+    def _diagnose_url(self):
+        """连接失败时，针对最常见的“把网页地址当成视频流”给出可操作提示。"""
+        url = getattr(self, "_last_url", "") or self.url_var.get().strip()
+        if not url:
+            return ""
+        low = url.lower()
+        if low.startswith("rtsp://"):
+            return ("提示：RTSP 地址不能用浏览器直接打开，需在本软件内播放（也可用 VLC 验证）。"
+                    "若仍失败，多为账号密码错误、554 端口不通、传输协议(TCP/UDP)不匹配或摄像头离线。")
+        if low.startswith("http://") or low.startswith("https://"):
+            streamish = any(k in low for k in (
+                ".mjpg", ".mjpeg", "/video", "stream", ".m3u8", ".flv",
+                "/live", "cgi", "snapshot", "jpg", "jpeg"))
+            if not streamish:
+                return ("提示：该地址看起来是摄像头的网页管理界面（浏览器能打开），"
+                        "但它不是视频流地址，所以无法在此显示画面。请点"
+                        "“ONVIF 自动发现 / 获取 RTSP 地址”，或在“常见模板”中选择 "
+                        "MJPEG/HLS 流地址。")
+        return ""
+
     def _on_connect_failed(self, msg):
         self.running = False
         self.cap = None
@@ -3303,8 +3326,11 @@ class NetCamWindow(tk.Toplevel):
         self.btn_shot.configure(state="disabled")
         self.btn_rec.configure(state="disabled")
         self.status_var.set("状态：连接失败")
-        self.video.configure(image="", text="连接失败\n\n请查看下方日志。")
+        self.video.configure(image="", text="连接失败\n\n请查看下方日志中的原因与解决提示。")
         self.tk_img = None
+        hint = self._diagnose_url()
+        if hint:
+            msg = msg + "\n" + hint
         self.log(msg, "err")
 
     def _on_reader_exit(self):
@@ -4324,7 +4350,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.1" % APP_NAME)
+        self.title("%s  v1.1.1" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _app_icon = self._load_caishen(256)
@@ -5083,7 +5109,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.1.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
