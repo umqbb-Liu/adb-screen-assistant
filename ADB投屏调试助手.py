@@ -5882,20 +5882,202 @@ class NetCamWindow(tk.Toplevel):
             pass
 
     def _feat_track(self, logbox):
+        # 只读：通过主板涂鸦 App 功能面板的图标高亮颜色判断追踪开关状态，
+        # 不点击“移动追踪”本身，避免误切换；不做 PC 视觉跟随。
         self._feat_append(logbox,
-                          "自动追踪（智能跟踪）属于厂商私有智能功能，标准 ONVIF 没有统一开关。"
-                          "本机实测 Analytics 规则写接口未开放（RuleOptionsSupported=false），"
-                          "无法通过通用协议远程开启/关闭；请在摄像头官方 App 中设置，"
-                          "或在上方“控制协议”选择海康/大华后尝试对应智能接口。")
+                          "正在读取主板涂鸦 App 的“移动追踪”状态（只读，不会切换开关）…")
+        threading.Thread(target=self._track_read_worker,
+                         args=(logbox,), daemon=True).start()
+
+    def _adb_exec_bytes(self, adb, ser, args, timeout=20):
+        import subprocess as _sp
+        try:
+            p = _sp.run([adb, "-s", ser] + args, capture_output=True,
+                        timeout=timeout,
+                        creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+            return p.returncode, p.stdout or b"", p.stderr or b""
+        except Exception as e:
+            return -1, b"", str(e).encode("utf-8", "ignore")
+
+    def _track_dump_ui(self, adb, ser):
+        self._adb_shell(adb, ser,
+                        "uiautomator dump /data/local/tmp/.track_ui.xml", 10)
+        _rc, xml, _e = self._adb_shell(
+            adb, ser, "cat /data/local/tmp/.track_ui.xml", 8)
+        return xml or ""
+
+    def _track_icon_state(self, png_bytes, box, ui_w, ui_h):
+        """在功能项图标区域统计高饱和彩色像素：彩色=开启，纯灰=关闭。"""
+        import io as _io
+        import colorsys as _cs
+        from PIL import Image as _Image
+        try:
+            im = _Image.open(_io.BytesIO(png_bytes)).convert("RGB")
+        except Exception as e:
+            return "unknown", "截图解析失败：%s" % e
+        W, H = im.size
+        x1, y1, x2, y2 = box
+        sx = W / ui_w if ui_w else 1.0
+        sy = H / ui_h if ui_h else 1.0
+        # 导航栏显示时截图比 UI 根节点高几十像素，内容区仍从顶部对齐，不做纵向缩放
+        if ui_h and abs(H - ui_h) <= max(40, int(0.06 * H)):
+            sy = 1.0
+        X1, Y1, X2, Y2 = int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)
+        iw, ih = X2 - X1, Y2 - Y1
+        # 图标位于功能项上半部，文字在底部，只在图标带内滑动取最密窗口
+        top = Y1 + int(ih * 0.06)
+        bot = Y1 + int(ih * 0.62)
+        cx = (X1 + X2) // 2
+        half = max(18, int(iw * 0.17))
+        win_h = max(24, int(ih * 0.34))
+        best = None
+        y = top
+        end = max(top, bot - win_h)
+        while y <= end:
+            xa, xb = max(0, cx - half), min(W, cx + half)
+            ya, yb = max(0, y), min(H, y + win_h)
+            if yb - ya >= 10 and xb - xa >= 10:
+                px = list(im.crop((xa, ya, xb, yb)).getdata())
+                n = len(px)
+                colored = dark = 0
+                for r, g, b in px:
+                    _h, s, v = _cs.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+                    if s > 0.28 and v > 0.35:
+                        colored += 1
+                    if v < 0.45:
+                        dark += 1
+                cr, dr = colored / n, dark / n
+                score = colored * 2 + dark
+                if best is None or score > best[0]:
+                    best = (score, cr, dr)
+            y += 6
+        if not best:
+            return "unknown", "未定位到图标区域"
+        _, cr, dr = best
+        if cr >= 0.03:
+            return "on", "彩色像素占比 %.2f" % cr
+        if dr >= 0.03:
+            return "off", "灰色图标（深色线条占比 %.2f）" % dr
+        return "unknown", "图标像素不足（彩色 %.2f / 深色 %.2f）" % (cr, dr)
+
+    def _track_read_worker(self, logbox):
+        import re as _re
+        import xml.etree.ElementTree as _ET
+        adb, ser = self._adb_for_talk()
+        if not adb or not os.path.isfile(adb) or not ser:
+            self._feat_append_async(
+                logbox,
+                "未检测到已连接的安卓主板（ADB），无法读取涂鸦 App 内的追踪状态。"
+                "请先在主界面连接主板，并在涂鸦 App 打开该摄像头预览。"
+                "标准 ONVIF 也没有统一的追踪开关可读（本机 Analytics 写接口未开放）。")
+            return
+        try:
+            _rc, focus, _e = self._adb_shell(
+                adb, ser, "dumpsys window | grep mCurrentFocus", 6)
+            if "TRCTSmartCameraPanelActivity" not in (focus or ""):
+                self._feat_append_async(
+                    logbox,
+                    "主板当前不在摄像头预览页。请先在涂鸦 App 打开该摄像头画面，"
+                    "再点“移动追踪”读取（本功能不会自动跳转或切换开关）。")
+                return
+            xml = self._track_dump_ui(adb, ser)
+            try:
+                root = _ET.fromstring(xml)
+            except Exception:
+                root = None
+            # 功能面板未展开时，仅点“功能”tab 展开（导航动作，不改变任何开关）
+            if root is not None and "tuya_ipc_more_tracking" not in xml:
+                xy = None
+                for n in root.iter("node"):
+                    if (n.get("text") or "").strip() == "功能":
+                        m = _re.search(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+                                       n.get("bounds") or "")
+                        if m:
+                            x1, y1, x2, y2 = map(int, m.groups())
+                            xy = ((x1 + x2) // 2, (y1 + y2) // 2)
+                            break
+                if xy is None:
+                    xy = (1728, 1016)
+                self._adb_shell(adb, ser, "input tap %d %d" % xy, 6)
+                time.sleep(1.8)
+                xml = self._track_dump_ui(adb, ser)
+                try:
+                    root = _ET.fromstring(xml)
+                except Exception:
+                    root = None
+            if root is None:
+                self._feat_append_async(logbox,
+                                        "无法解析主板界面（uiautomator 抓取失败），请重试。")
+                return
+            track_b = None
+            ui_w = ui_h = 0
+            first = None
+            for n in root.iter("node"):
+                if first is None:
+                    first = n
+                desc = n.get("content-desc") or ""
+                if desc == "tuya_ipc_more_tracking" or \
+                        desc.startswith("tuya_ipc_more_tracking"):
+                    m = _re.search(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+                                  n.get("bounds") or "")
+                    if m:
+                        track_b = tuple(map(int, m.groups()))
+            if first is not None:
+                m = _re.search(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+                               first.get("bounds") or "")
+                if m:
+                    ui_w, ui_h = int(m.group(3)), int(m.group(4))
+            if not track_b:
+                self._feat_append_async(
+                    logbox,
+                    "当前界面没有“移动追踪”功能项（功能面板可能未展开或布局不同）。"
+                    "请在涂鸦 App 摄像头页底部点“功能”展开后重试。")
+                return
+            rc, png, err = self._adb_exec_bytes(
+                adb, ser, ["exec-out", "screencap", "-p"], 20)
+            if rc != 0 or not png or png[:8] != b"\x89PNG\r\n\x1a\n":
+                self._feat_append_async(
+                    logbox, "主板截图失败：%s"
+                            % (err.decode("utf-8", "ignore") or "未知错误"))
+                return
+            state, detail = self._track_icon_state(png, track_b, ui_w, ui_h)
+            if state == "on":
+                self._feat_append_async(
+                    logbox,
+                    "移动追踪：当前为【开启】（功能面板图标彩色高亮）。"
+                    "仅读取状态，未做任何切换。")
+            elif state == "off":
+                self._feat_append_async(
+                    logbox,
+                    "移动追踪：当前为【关闭】（功能面板图标为灰色）。"
+                    "仅读取状态，未做任何切换。")
+            else:
+                self._feat_append_async(
+                    logbox,
+                    "未能从图标可靠识别开关状态（%s）。可在主板涂鸦 App 的"
+                    "“功能”面板直接查看；标准 ONVIF 不提供该私有智能功能的状态读取。"
+                    % detail)
+        except Exception as e:
+            self._feat_append_async(logbox, "读取移动追踪状态失败：%s" % e)
 
     def _feat_playback(self, logbox):
+        # 本机实测无 Replay/Recording 服务、RTSP 无回放轨，TF 卡回放走物理取卡最稳。
+        self._feat_append(logbox,
+                          "TF 卡录像建议直接取卡读取（标准 ONVIF/RTSP 无法读取卡内回放，"
+                          "私有回放需厂商云授权）。操作步骤：")
+        steps = [
+            "先在摄像头官方 App 确认已开启“本地录像/TF 卡录像”，并等待文件写入完成；",
+            "建议先断电，找到机身或镜头底座的 TF 卡槽（部分机型需掀开防尘盖或拧螺丝），取出 microSD 卡；",
+            "用读卡器插入电脑，在 DCIM、record、video、MP4 等目录中按时间查找录像（多为 MP4）；",
+            "把视频复制到电脑即可播放；若无法播放，可能是厂家私有封装或加密，需用官方播放器，或在 App 内回放后导出；",
+            "取卡插回摄像头即可继续录像。需要时可让我批量复制、按日期整理或转码为通用 MP4。",
+        ]
+        for i, s in enumerate(steps, 1):
+            self._feat_append(logbox, "%d）%s" % (i, s))
         info = self.onvif_info
         if not info or not info.get("replay_xaddr"):
             self._feat_append(logbox,
-                              "设备未声明 Replay/Recording 服务，标准 ONVIF 无法读取 TF 卡录像；"
-                              "本机 RTSP 也只有实时直播轨、没有回放轨。TF 卡回放/下载通常由"
-                              "厂商私有接口或官方 App 提供：海康可在对应协议下用 ISAPI 搜索录像，"
-                              "大华可用 playback CGI，其他品牌需其私有协议或云授权。")
+                              "（设备未声明 ONVIF Replay/Recording 服务，不做在线回放探测。）")
             return
         u, p = self.user_var.get().strip(), self.pwd_var.get()
 
@@ -7078,7 +7260,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.8.0" % APP_NAME)
+        self.title("%s  v1.8.1" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _ico = resource_path(os.path.join("assets", "财神.ico"))
@@ -7845,7 +8027,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.8.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.8.1", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
