@@ -3205,9 +3205,6 @@ class NetCamWindow(tk.Toplevel):
         self.onvif_info = None
         self._onvif_probing = False
         self._onvif_device_url = ""
-        self.ptz_dlg = None
-        self.img_dlg = None
-        self.feat_dlg = None
 
         cfg = getattr(self.app, "cfg", {}) or {}
         self.history = [u for u in (cfg.get("netcam_history") or []) if u]
@@ -3286,55 +3283,142 @@ class NetCamWindow(tk.Toplevel):
         ttk.Label(r4, text="（自动扫描端口+ONVIF；也可手动填 IP，画面均在本窗口显示）",
                   foreground="#94a3b8").pack(side="left", padx=8)
 
-        # 视频区
+        # 视频区（控制全部悬浮在画面上，不弹独立窗口）
         vf = ttk.LabelFrame(self, text="实时画面", padding=6)
         vf.pack(fill="both", expand=True, padx=10, pady=(4, 6))
-        self.video = tk.Label(vf, bg="#0b1220", fg="#94a3b8",
+        self.video_wrap = tk.Frame(vf, bg="#0b1220")
+        self.video_wrap.pack(fill="both", expand=True)
+        self.video = tk.Label(self.video_wrap, bg="#0b1220", fg="#94a3b8",
                               text="未连接\n\n在上方填入视频流地址（rtsp:// 或 .mjpg/.m3u8）后点“连接”\n"
                                    "画面直接显示在本窗口，不会打开浏览器；\n"
                                    "注意：要填视频流地址，不是摄像头的管理网页地址",
                               font=("Microsoft YaHei UI", 11), justify="center")
-        self.video.pack(fill="both", expand=True)
+        self.video.place(relx=0.5, rely=0.5, anchor="center")
 
-        # 控制行（第一行：画面操作）
-        ctl = ttk.Frame(self, padding=(10, 0))
-        ctl.pack(fill="x")
-        self.btn_shot = ttk.Button(ctl, text="📷 抓拍保存", command=self.snapshot,
-                                   state="disabled")
-        self.btn_shot.pack(side="left")
-        self.btn_rec = ttk.Button(ctl, text="● 开始录像", command=self.toggle_record,
-                                  state="disabled")
-        self.btn_rec.pack(side="left", padx=6)
-        self.btn_rot = ttk.Button(ctl, text="🔄 旋转 0°", command=self.rotate_frame,
-                                  state="disabled")
-        self.btn_rot.pack(side="left")
-        self.btn_zin = ttk.Button(ctl, text="🔍+", width=5, command=self.zoom_in,
-                                  state="disabled")
-        self.btn_zin.pack(side="left", padx=(6, 2))
-        self.btn_zout = ttk.Button(ctl, text="🔍−", width=5, command=self.zoom_out,
-                                   state="disabled")
-        self.btn_zout.pack(side="left")
-        self.btn_fit = ttk.Button(ctl, text="适应窗口", command=self.zoom_fit,
-                                  state="disabled")
-        self.btn_fit.pack(side="left", padx=(6, 0))
+        # 顶部状态条
+        topbar = tk.Frame(self.video_wrap, bg="#111827", height=26)
+        topbar.place(relx=0, rely=0, relwidth=1.0, anchor="nw")
+        topbar.pack_propagate(False)
         self.status_var = tk.StringVar(value="状态：未连接")
-        ttk.Label(ctl, textvariable=self.status_var,
-                  foreground="#475569").pack(side="left", padx=8)
+        tk.Label(topbar, textvariable=self.status_var, bg="#111827", fg="#cbd5e1",
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(
+            side="left", padx=10)
 
-        # 控制行（第二行：摄像头设备控制）
-        ctl2 = ttk.Frame(self, padding=(10, 3))
-        ctl2.pack(fill="x")
-        self.btn_ptz = ttk.Button(ctl2, text="🎥 云台方向 / 变焦",
-                                  command=self.open_ptz, state="disabled")
-        self.btn_ptz.pack(side="left")
-        self.btn_img = ttk.Button(ctl2, text="🌙 夜视 / 抗闪烁",
-                                  command=self.open_imaging, state="disabled")
-        self.btn_img.pack(side="left", padx=6)
-        self.btn_feat = ttk.Button(ctl2, text="🛠 移动侦测 / 追踪 / 回放",
-                                   command=self.open_features, state="disabled")
-        self.btn_feat.pack(side="left")
-        ttk.Label(ctl2, text="（云台/夜视等需摄像头支持 ONVIF，部分功能需账号密码）",
-                  foreground="#94a3b8").pack(side="left", padx=8)
+        # 底部悬浮控制条
+        bottom = tk.Frame(self.video_wrap, bg="#111827")
+        bottom.place(relx=0.5, rely=1.0, anchor="s", y=-8)
+
+        def mkbtn(parent, text, cmd, bg="#374151", fg="#f9fafb", width=None):
+            b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
+                           activebackground="#4b5563", activeforeground="#ffffff",
+                           relief="flat", bd=0, font=("Microsoft YaHei UI", 9),
+                           padx=8, pady=4, cursor="hand2",
+                           disabledforeground="#9ca3af")
+            if width:
+                b.configure(width=width)
+            return b
+
+        self.btn_shot = mkbtn(bottom, "📷 抓拍", self.snapshot)
+        self.btn_rec = mkbtn(bottom, "● 开始录像", self.toggle_record, bg="#16a34a")
+        self.btn_rot = mkbtn(bottom, "🔄 旋转", self.rotate_frame)
+        self.btn_zin = mkbtn(bottom, "放大", self.zoom_in)
+        self.btn_zout = mkbtn(bottom, "缩小", self.zoom_out)
+        self.btn_fit = mkbtn(bottom, "适应", self.zoom_fit)
+        self.btn_ptz = mkbtn(bottom, "🎥 云台", self.toggle_ptz_panel)
+        self.btn_img = mkbtn(bottom, "🌙 图像", self.toggle_img_panel)
+        self.btn_feat = mkbtn(bottom, "🛠 更多", self.toggle_feat_panel)
+        for b in (self.btn_shot, self.btn_rec, self.btn_rot, self.btn_zin,
+                  self.btn_zout, self.btn_fit, self.btn_ptz, self.btn_img,
+                  self.btn_feat):
+            b.pack(side="left", padx=3)
+            b.configure(state="disabled")
+
+        # ---- 云台悬浮面板（右下角，默认隐藏）----
+        self.ptz_panel = tk.Frame(self.video_wrap, bg="#1f2937", bd=1, relief="solid")
+        tk.Label(self.ptz_panel, text="云台（按住方向转动，松开停止）",
+                 bg="#1f2937", fg="#e5e7eb",
+                 font=("Microsoft YaHei UI", 9)).grid(
+            row=0, column=0, columnspan=3, pady=(8, 4), padx=10)
+        pg = tk.Frame(self.ptz_panel, bg="#1f2937")
+        pg.grid(row=1, column=0, padx=10)
+
+        def dir_btn(text, r, c, pan=0.0, tilt=0.0):
+            b = tk.Button(pg, text=text, width=4, height=1, bg="#374151", fg="#fff",
+                          activebackground="#4b5563", relief="flat", bd=0,
+                          font=("Microsoft YaHei UI", 11), cursor="hand2")
+            b.grid(row=r, column=c, padx=3, pady=3)
+            b.bind("<ButtonPress-1>", lambda e: self._ptz_send(pan, tilt, 0.0))
+            b.bind("<ButtonRelease-1>", lambda e: self._ptz_stop())
+            b.bind("<Leave>", lambda e: self._ptz_stop())
+
+        dir_btn("↑", 0, 1, 0.0, 1.0)
+        dir_btn("←", 1, 0, -1.0, 0.0)
+        dir_btn("■", 1, 1)
+        dir_btn("→", 1, 2, 1.0, 0.0)
+        dir_btn("↓", 2, 1, 0.0, -1.0)
+
+        zf = tk.Frame(self.ptz_panel, bg="#1f2937")
+        zf.grid(row=2, column=0, pady=(6, 2))
+        for txt, z in (("变焦＋", 1.0), ("变焦－", -1.0)):
+            b = tk.Button(zf, text=txt, width=7, bg="#374151", fg="#fff",
+                          activebackground="#4b5563", relief="flat", bd=0,
+                          font=("Microsoft YaHei UI", 9), cursor="hand2")
+            b.pack(side="left", padx=4)
+            b.bind("<ButtonPress-1>", lambda e, zz=z: self._ptz_send(0, 0, zz))
+            b.bind("<ButtonRelease-1>", lambda e: self._ptz_stop())
+            b.bind("<Leave>", lambda e: self._ptz_stop())
+
+        sf = tk.Frame(self.ptz_panel, bg="#1f2937")
+        sf.grid(row=3, column=0, pady=(2, 10))
+        tk.Label(sf, text="速度", bg="#1f2937", fg="#cbd5e1",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self._ptz_speed_var = tk.DoubleVar(value=0.5)
+        ttk.Scale(sf, from_=0.1, to=1.0, variable=self._ptz_speed_var,
+                  length=130).pack(side="left", padx=6)
+
+        # ---- 图像悬浮面板（左下角，默认隐藏）----
+        self.img_panel = tk.Frame(self.video_wrap, bg="#1f2937", bd=1, relief="solid")
+        tk.Label(self.img_panel, text="红外夜视 / 滤光片", bg="#1f2937", fg="#e5e7eb",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
+        irf = tk.Frame(self.img_panel, bg="#1f2937")
+        irf.pack(padx=8)
+        for txt, val in (("自动", "AUTO"), ("白天", "ON"), ("夜视", "OFF")):
+            tk.Button(irf, text=txt, width=6, bg="#374151", fg="#fff",
+                      activebackground="#4b5563", relief="flat", bd=0,
+                      font=("Microsoft YaHei UI", 9), cursor="hand2",
+                      command=lambda v=val: self._imaging_apply(ircut=v)).pack(
+                side="left", padx=3)
+        tk.Label(self.img_panel, text="抗闪烁（市电频率）", bg="#1f2937", fg="#e5e7eb",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
+        ff = tk.Frame(self.img_panel, bg="#1f2937")
+        ff.pack(padx=8)
+        for txt, val in (("50Hz", "50Hz"), ("60Hz", "60Hz"), ("关闭", "Off")):
+            tk.Button(ff, text=txt, width=6, bg="#374151", fg="#fff",
+                      activebackground="#4b5563", relief="flat", bd=0,
+                      font=("Microsoft YaHei UI", 9), cursor="hand2",
+                      command=lambda v=val: self._imaging_apply(flicker=v)).pack(
+                side="left", padx=3)
+        self.img_status_var = tk.StringVar(value="")
+        tk.Label(self.img_panel, textvariable=self.img_status_var, bg="#1f2937",
+                 fg="#93c5fd", font=("Microsoft YaHei UI", 8), wraplength=260,
+                 justify="left").pack(anchor="w", padx=10, pady=(6, 10))
+
+        # ---- 更多功能悬浮面板（左下角，默认隐藏）----
+        self.feat_panel = tk.Frame(self.video_wrap, bg="#1f2937", bd=1, relief="solid")
+        bf = tk.Frame(self.feat_panel, bg="#1f2937")
+        bf.pack(fill="x", padx=8, pady=(8, 4))
+        for txt, cmd in (
+                ("检测服务", lambda: self._feat_probe(self.feat_log)),
+                ("移动侦测", lambda: self._feat_motion(self.feat_log)),
+                ("移动追踪", lambda: self._feat_track(self.feat_log)),
+                ("TF回放", lambda: self._feat_playback(self.feat_log))):
+            tk.Button(bf, text=txt, bg="#374151", fg="#fff", activebackground="#4b5563",
+                      relief="flat", bd=0, font=("Microsoft YaHei UI", 9),
+                      cursor="hand2", command=cmd).pack(side="left", padx=3)
+        self.feat_log = tk.Text(self.feat_panel, height=7, width=52, bg="#0b1220",
+                                fg="#cbd5e1", font=("Consolas", 8), relief="flat",
+                                padx=6, pady=4)
+        self.feat_log.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
         logf = ttk.LabelFrame(self, text="日志", padding=6)
         logf.pack(fill="x", padx=10, pady=(4, 10))
@@ -4018,8 +4102,8 @@ class NetCamWindow(tk.Toplevel):
                     frame = self._rotate_frame(frame)
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     img = Image.fromarray(rgb)
-                    cw = max(100, self.video.winfo_width())
-                    ch = max(100, self.video.winfo_height())
+                    cw = max(100, self.video_wrap.winfo_width() - 16)
+                    ch = max(100, self.video_wrap.winfo_height() - 26 - 52)
                     iw, ih = img.size
                     scale = min(cw / iw, ch / ih) * self.zoom
                     if scale > 0:
@@ -4112,7 +4196,7 @@ class NetCamWindow(tk.Toplevel):
     def toggle_record(self):
         if self.recording:
             self._stop_writer(finalize=True)
-            self.btn_rec.configure(text="● 开始录像")
+            self.btn_rec.configure(text="● 开始录像", bg="#16a34a")
             self.log("正在封装录像文件…", "dim")
             return
         with self._lock:
@@ -4139,7 +4223,7 @@ class NetCamWindow(tk.Toplevel):
         self._rec_start = time.time()
         self._finalize_rec = False
         self.recording = True
-        self.btn_rec.configure(text="■ 停止录像")
+        self.btn_rec.configure(text="■ 停止录像", bg="#dc2626")
         self.log("开始录像（%dx%d @ %.0ffps），停止后保存到：%s" % (
             w, h, fps, self.dir_var.get().strip() or self.save_dir), "ok")
 
@@ -4269,14 +4353,30 @@ class NetCamWindow(tk.Toplevel):
             except Exception:
                 pass
 
-    # ---------------- 云台 ----------------
-    def open_ptz(self):
-        if self.ptz_dlg is not None and self.ptz_dlg.winfo_exists():
-            self.ptz_dlg.lift()
-            self.ptz_dlg.focus_force()
+    # ---------------- 悬浮面板切换 ----------------
+    def _hide_overlays(self):
+        for name in ("ptz_panel", "img_panel", "feat_panel"):
+            w = getattr(self, name, None)
+            if w is not None:
+                try:
+                    w.place_forget()
+                except Exception:
+                    pass
+
+    def _show_overlay(self, panel, anchor="se", x=-8, y=-52):
+        self._hide_overlays()
+        panel.place(relx=1.0 if anchor.endswith("e") else 0.0,
+                    rely=1.0, anchor=anchor, x=x, y=y)
+        panel.lift()
+
+    # ---------------- 云台（画面内悬浮方向盘） ----------------
+    def toggle_ptz_panel(self):
+        if self.ptz_panel.winfo_ismapped():
+            self.ptz_panel.place_forget()
+            self._ptz_stop()
             return
 
-        def build(info):
+        def show(info):
             if not info or not info.get("ptz_xaddr") or not info.get("profile_token"):
                 messagebox.showinfo(
                     "云台控制",
@@ -4286,83 +4386,9 @@ class NetCamWindow(tk.Toplevel):
                     "3. 需要在上方填写摄像头账号密码后重新连接。",
                     parent=self)
                 return
-            self._build_ptz_dlg(info)
+            self._show_overlay(self.ptz_panel, "se", -8, -52)
 
-        self._ensure_onvif(build)
-
-    def _build_ptz_dlg(self, info):
-        dlg = tk.Toplevel(self)
-        self.ptz_dlg = dlg
-        dlg.title("云台控制（按住方向键转动，松开停止）")
-        dlg.geometry("340x430")
-        dlg.minsize(320, 400)
-        dlg.configure(bg="#dde5ee")
-        dlg.transient(self)
-
-        ttk.Label(dlg, text="%s %s" % (info.get("manufacturer", ""),
-                                       info.get("model", "")),
-                  foreground="#475569").pack(pady=(10, 2))
-        ttk.Label(dlg, text="按住方向键连续转动，松开即停；变焦同理。",
-                  foreground="#94a3b8").pack()
-
-        pad = ttk.Frame(dlg, padding=12)
-        pad.pack()
-        grid = ttk.Frame(pad)
-        grid.pack()
-
-        def hold(pan, tilt, zoom=0.0):
-            def press(_e=None):
-                self._ptz_send(pan, tilt, zoom)
-            def release(_e=None):
-                self._ptz_stop()
-            return press, release
-
-        def make_btn(text, r, c, pan=0.0, tilt=0.0, zoom=0.0, w=5):
-            b = tk.Button(grid, text=text, width=w, height=2,
-                          bg="#eef2f7", activebackground="#cfe0f5",
-                          relief="raised", bd=2, font=("Microsoft YaHei UI", 11))
-            b.grid(row=r, column=c, padx=4, pady=4)
-            pr, rl = hold(pan, tilt, zoom)
-            b.bind("<ButtonPress-1>", pr)
-            b.bind("<ButtonRelease-1>", rl)
-            b.bind("<Leave>", lambda e: self._ptz_stop())
-            return b
-
-        make_btn("↑", 0, 1, 0.0, 1.0)
-        make_btn("←", 1, 0, -1.0, 0.0)
-        make_btn("■", 1, 1, 0.0, 0.0)
-        make_btn("→", 1, 2, 1.0, 0.0)
-        make_btn("↓", 2, 1, 0.0, -1.0)
-
-        zf = ttk.Frame(pad)
-        zf.pack(pady=(6, 0))
-        for txt, z in (("变焦 ＋", 1.0), ("变焦 －", -1.0)):
-            b = tk.Button(zf, text=txt, width=10, height=1,
-                          bg="#eef2f7", activebackground="#cfe0f5", relief="raised", bd=2)
-            b.pack(side="left", padx=6)
-            pr, rl = hold(0.0, 0.0, z)
-            b.bind("<ButtonPress-1>", pr)
-            b.bind("<ButtonRelease-1>", rl)
-            b.bind("<Leave>", lambda e: self._ptz_stop())
-
-        speed_var = tk.DoubleVar(value=0.5)
-        sf = ttk.Frame(pad)
-        sf.pack(pady=10)
-        ttk.Label(sf, text="速度").pack(side="left")
-        ttk.Scale(sf, from_=0.1, to=1.0, variable=speed_var, length=150).pack(
-            side="left", padx=8)
-
-        status = tk.StringVar(value="就绪")
-        ttk.Label(dlg, textvariable=status, foreground="#475569").pack()
-
-        def close():
-            self._ptz_stop()
-            self.ptz_dlg = None
-            dlg.destroy()
-
-        ttk.Button(dlg, text="关闭", command=close).pack(pady=10)
-        dlg.protocol("WM_DELETE_WINDOW", close)
-        self._ptz_speed_var = speed_var
+        self._ensure_onvif(show)
 
     def _ptz_send(self, pan, tilt, zoom):
         info = self.onvif_info
@@ -4399,12 +4425,12 @@ class NetCamWindow(tk.Toplevel):
         threading.Thread(target=work, daemon=True).start()
 
     # ---------------- 夜视 / 抗闪烁 ----------------
-    def open_imaging(self):
-        if self.img_dlg is not None and self.img_dlg.winfo_exists():
-            self.img_dlg.lift()
+    def toggle_img_panel(self):
+        if self.img_panel.winfo_ismapped():
+            self.img_panel.place_forget()
             return
 
-        def build(info):
+        def show(info):
             if not info or not info.get("imaging_xaddr") or not info.get("video_source_token"):
                 messagebox.showinfo(
                     "夜视 / 抗闪烁",
@@ -4412,49 +4438,11 @@ class NetCamWindow(tk.Toplevel):
                     "可能需要账号密码、设备不支持，或该功能由厂商私有协议提供。",
                     parent=self)
                 return
-            self._build_imaging_dlg(info)
+            self._show_overlay(self.img_panel, "sw", 8, -52)
+            self.img_status_var.set("正在读取当前设置…")
+            self._imaging_refresh(self.img_status_var)
 
-        self._ensure_onvif(build)
-
-    def _build_imaging_dlg(self, info):
-        dlg = tk.Toplevel(self)
-        self.img_dlg = dlg
-        dlg.title("夜视 / 抗闪烁（ONVIF 成像）")
-        dlg.geometry("420x360")
-        dlg.minsize(380, 320)
-        dlg.configure(bg="#dde5ee")
-        dlg.transient(self)
-
-        ttk.Label(dlg, text="%s %s" % (info.get("manufacturer", ""),
-                                       info.get("model", "")),
-                  foreground="#475569").pack(pady=(10, 4))
-
-        cur = tk.StringVar(value="正在读取当前设置…")
-        ttk.Label(dlg, textvariable=cur, foreground="#334155",
-                  wraplength=380, justify="left").pack(padx=14, anchor="w")
-
-        f1 = ttk.LabelFrame(dlg, text="红外夜视 / 滤光片", padding=10)
-        f1.pack(fill="x", padx=14, pady=10)
-        for txt, val in (("自动", "AUTO"), ("白天（彩色）", "ON"), ("夜视（黑白）", "OFF")):
-            ttk.Button(f1, text=txt, width=14,
-                       command=lambda v=val: self._imaging_apply(ircut=v, status=cur)
-                       ).pack(side="left", padx=4)
-
-        f2 = ttk.LabelFrame(dlg, text="抗闪烁（市电频率）", padding=10)
-        f2.pack(fill="x", padx=14)
-        for txt, val in (("50Hz", "50Hz"), ("60Hz", "60Hz"), ("关闭", "Off")):
-            ttk.Button(f2, text=txt, width=10,
-                       command=lambda v=val: self._imaging_apply(flicker=v, status=cur)
-                       ).pack(side="left", padx=4)
-
-        ttk.Label(dlg, text="说明：不同摄像头对“夜视”的实现不同；若设置后无变化，"
-                            "通常需在摄像头官方 App/网页中开启红外灯或智能夜视。",
-                  foreground="#94a3b8", wraplength=380, justify="left").pack(
-            padx=14, pady=10)
-        ttk.Button(dlg, text="关闭", command=dlg.destroy).pack(pady=(0, 10))
-        dlg.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "img_dlg", None),
-                                                   dlg.destroy()))
-        self._imaging_refresh(cur)
+        self._ensure_onvif(show)
 
     def _imaging_refresh(self, status_var):
         info = self.onvif_info
@@ -4485,6 +4473,8 @@ class NetCamWindow(tk.Toplevel):
         info = self.onvif_info
         if not info:
             return
+        if status is None:
+            status = getattr(self, "img_status_var", None)
         u, p = self.user_var.get().strip(), self.pwd_var.get()
         if status:
             status.set("正在下发设置…")
@@ -4514,60 +4504,24 @@ class NetCamWindow(tk.Toplevel):
         threading.Thread(target=work, daemon=True).start()
 
     # ---------------- 移动侦测 / 追踪 / TF 回放 ----------------
-    def open_features(self):
-        if self.feat_dlg is not None and self.feat_dlg.winfo_exists():
-            self.feat_dlg.lift()
+    def toggle_feat_panel(self):
+        if self.feat_panel.winfo_ismapped():
+            self.feat_panel.place_forget()
             return
-        dlg = tk.Toplevel(self)
-        self.feat_dlg = dlg
-        dlg.title("移动侦测 / 自动追踪 / TF 卡回放")
-        dlg.geometry("620x480")
-        dlg.minsize(560, 420)
-        dlg.configure(bg="#dde5ee")
-        dlg.transient(self)
-
-        info = self.onvif_info or {}
-        head = "%s %s" % (info.get("manufacturer", ""), info.get("model", ""))
-        ttk.Label(dlg, text=head or "摄像头功能",
-                  font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
-        ttk.Label(dlg,
-                  text="移动侦测、自动追踪、TF 卡录像回放因厂商私有协议差异较大，"
-                       "下面先做标准 ONVIF 能力探测；若设备未开放标准接口，需按品牌协议适配。",
-                  foreground="#475569", wraplength=580, justify="left").pack(
-            anchor="w", padx=14)
-
-        btns = ttk.Frame(dlg, padding=(14, 8))
-        btns.pack(fill="x")
-        ttk.Button(btns, text="🔍 检测事件/录像服务",
-                   command=lambda: self._feat_probe(logbox)).pack(side="left")
-        ttk.Button(btns, text="移动侦测",
-                   command=lambda: self._feat_motion(logbox)).pack(side="left", padx=6)
-        ttk.Button(btns, text="移动追踪",
-                   command=lambda: self._feat_track(logbox)).pack(side="left")
-        ttk.Button(btns, text="TF 卡回放",
-                   command=lambda: self._feat_playback(logbox)).pack(side="left", padx=6)
-
-        lf = ttk.LabelFrame(dlg, text="探测结果 / 说明", padding=6)
-        lf.pack(fill="both", expand=True, padx=14, pady=(0, 10))
-        logbox = tk.Text(lf, height=12, bg="#eef2f7", fg="#334155",
-                         font=("Consolas", 9), relief="flat", padx=6, pady=4)
-        logbox.pack(fill="both", expand=True)
-
-        def append(msg):
-            ts = datetime.datetime.now().strftime("%H:%M:%S")
-            logbox.insert("end", "[%s] %s\n" % (ts, msg))
-            logbox.see("end")
-
-        append("提示：先在上方填好摄像头账号密码并连接，再点检测，结果更完整。")
-        if info:
-            append("ONVIF 服务：事件=%s；录像=%s；回放=%s。" % (
-                "有" if info.get("events_xaddr") else "无",
-                "有" if info.get("recording_xaddr") else "无",
-                "有" if info.get("replay_xaddr") else "无"))
-
-        ttk.Button(dlg, text="关闭", command=dlg.destroy).pack(pady=(0, 10))
-        dlg.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "feat_dlg", None),
-                                                  dlg.destroy()))
+        self._show_overlay(self.feat_panel, "sw", 8, -52)
+        if not getattr(self, "_feat_inited", False):
+            self._feat_inited = True
+            self._feat_append(
+                self.feat_log,
+                "移动侦测/自动追踪/TF回放因厂商协议差异大，先做标准 ONVIF 探测。")
+            info = self.onvif_info or {}
+            if info:
+                self._feat_append(
+                    self.feat_log,
+                    "ONVIF 服务：事件=%s；录像=%s；回放=%s。" % (
+                        "有" if info.get("events_xaddr") else "无",
+                        "有" if info.get("recording_xaddr") else "无",
+                        "有" if info.get("replay_xaddr") else "无"))
 
     def _feat_append_async(self, logbox, msg):
         try:
@@ -4665,6 +4619,10 @@ class NetCamWindow(tk.Toplevel):
     def on_close(self):
         try:
             self.running = False
+            try:
+                self._ptz_stop()
+            except Exception:
+                pass
             self._stop_writer(finalize=True)
             cap = self.cap
             if cap is not None:
@@ -5534,7 +5492,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("%s  v1.3.0" % APP_NAME)
+        self.title("%s  v1.4.0" % APP_NAME)
         # 窗口标题栏 / 任务栏 / 所有子窗口统一使用财神图标
         try:
             _app_icon = self._load_caishen(256)
@@ -6293,7 +6251,7 @@ class App(tk.Tk):
             tk.Label(win, image=img, bg=self.C_CARD).pack(pady=(20, 10))
         tk.Label(win, text=APP_NAME, bg=self.C_CARD, fg=self.C_CYAN,
                  font=("Microsoft YaHei UI", 14, "bold")).pack()
-        tk.Label(win, text="v1.3.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
+        tk.Label(win, text="v1.4.0", bg=self.C_CARD, fg=self.C_MUTED).pack(pady=(2, 10))
         tk.Label(win,
                  text="内置 adb（Google）、scrcpy（Genymobile），并使用 OpenCV/NumPy/Pillow 解码网络视频流；均为开源组件。",
                  bg=self.C_CARD, fg=self.C_FG, wraplength=420, justify="center").pack(pady=(0, 2))
